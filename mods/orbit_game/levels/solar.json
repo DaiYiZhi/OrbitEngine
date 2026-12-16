@@ -15,6 +15,7 @@
   "primary": "earth",
   "seed": 20261623,
   "count": 100,
+  "altitude_km": 300,
   "prefix": "SC-",
   "altitude_range_km": [450, 1600],
   "inclination_range_deg": [0, 65],
