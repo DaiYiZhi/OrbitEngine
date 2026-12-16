@@ -1,0 +1,306 @@
+// Exercise the installed application package through its public boundary.
+// The test deliberately does not link the game's scenes or planner sources.
+#include <orbit/application.hpp>
+#include "rail_metadata.h"
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+using namespace orbit;
+using the_orbit_game_rail::Json;
+using the_orbit_game_rail::JsonParser;
+using Path = std::filesystem::path;
+
+#define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (false)
+
+struct Session {
+    Host host;
+    std::shared_ptr<Application> app;
+    Session(const Path& root, WorldSpec defaults) : host(defaults) {
+        const std::vector<Path> controllers{root/"sunlight", root/"attitude"};
+        host.load(controllers);
+        app=load_application(root/"orbit_game", defaults, controllers);
+        CHECK(app);
+    }
+
+    AppResult invoke(const std::string& verb, const std::string& args, bool paused=true) {
+        return app->request(host,verb,"{\"args\":"+args+"}",paused);
+    }
+
+    Json run(const std::string& verb, const std::string& args="{}") {
+        const auto result=invoke(verb,args);
+        if (!result.error.empty()) throw std::runtime_error(verb+" failed: "+result.error);
+        CHECK(result.replaced==(verb=="load" || verb=="menu"));
+        return JsonParser(result.json).parse();
+    }
+
+    void rejected(const std::string& verb, const std::string& args, bool paused=true) {
+        const auto before=host.state();
+        const auto result=invoke(verb,args,paused);
+        CHECK(!result.error.empty() && !result.replaced);
+        const auto after=host.state();
+        CHECK(after.ids==before.ids && after.rows==before.rows && after.mass_kg==before.mass_kg);
+        CHECK(after.orientations_xyzw==before.orientations_xyzw);
+        CHECK(after.angular_velocity_rad_s==before.angular_velocity_rad_s);
+        CHECK(after.revision==before.revision && after.time_s==before.time_s);
+    }
+
+    double mass(const std::string& id) const {
+        const auto state=host.state();
+        const auto it=std::find(state.ids.begin(),state.ids.end(),id);
+        CHECK(it!=state.ids.end());
+        return state.mass_kg.at(it-state.ids.begin());
+    }
+};
+
+const std::string ferry=R"({"level":"ferry"})";
+const std::string docking=R"({"level":"docking"})";
+const std::string impulse=R"({"body_id":"SC-01","generation":1,"mode":"manual",)"
+    R"("effective_s":1,"horizon_s":3,"nodes":[{"kind":"impulse","id":"M0001",)"
+    R"("frame":"inertial","at_s":0,"duration_s":0,"vector":[0.1,0,0]}]})";
+
+std::string confirmation(const Json& preview) {
+    const auto& token=preview.at("token").string();
+    CHECK(!token.empty() && token.find_first_not_of("0123456789abcdef")==std::string::npos);
+    return "{\"confirmed\":true,\"token\":\""+token+"\"}";
+}
+
+void no_jolt(const Path& root) {
+    Session s(root,WorldSpec{});
+    s.run("load",ferry);
+    CHECK(!s.host.contacts_enabled());
+    s.rejected("preview",impulse);
+    CHECK(s.host.events(0,"impulse").empty());
+    const auto catalog=s.run("catalog");
+    const auto& levels=catalog.at("levels").array;
+    const auto disabled=std::find_if(levels.begin(),levels.end(),[](const Json& level){
+        return level.at("id").string()=="docking";
+    });
+    CHECK(disabled!=levels.end() && disabled->at("available").kind=='f');
+    CHECK(!disabled->at("reason").string().empty());
+    s.rejected("load",docking);
+    CHECK(s.mass("SC-01")==12000.);
+}
+
+void docking_exercise(const Path& root) {
+    WorldSpec defaults;
+    defaults.contacts=true;
+    Session s(root,defaults);
+    const auto levels=s.run("catalog").at("levels").array;
+    CHECK(std::any_of(levels.begin(),levels.end(),[](const Json& row){
+        return row.at("id").string()=="docking" && row.at("available").kind=='t';
+    }));
+    const auto start=s.run("load",docking);
+    CHECK(start.at("pilot").string()=="SC-01" && start.at("target").string()=="SC-02");
+    CHECK(s.host.state().ids==std::vector<std::string>({"SC-01","SC-02"}));
+    CHECK(!s.app->permits("runtime_timing","","",""));
+    CHECK(!s.app->permits("clock.step","","",""));
+    CHECK(!s.app->permits("mod.command","attitude","hold","SC-01"));
+    const auto tags=JsonParser(s.app->describe("SC-01").tags).parse();
+    CHECK(tags.at("port_id").string()=="port" && tags.at("port_radius_m").numeric()==.25);
+    CHECK(tags.at("port_position_m").array.at(2).numeric()==-3.);
+    const auto& initial=start.at("dock");
+    CHECK(initial.at("locked").kind=='f' && initial.at("armed").kind=='f');
+    CHECK(std::abs(initial.at("gap_m").numeric()-2.)<1.e-10);
+    CHECK(initial.at("ports_m").array.size()==2 && initial.at("mass_kg").numeric()==2000.);
+    const std::string arm=R"({"enabled":true})", release=R"({"confirmed":true})";
+    const std::string advance=R"({"duration_s":3})";
+    s.rejected("load",R"({"level":"docking","pilot_ship":"ferry"})");
+    s.rejected("load",R"({"level":"docking","custom_ship":{}})");
+    s.rejected("preview",impulse);
+    s.rejected("dock.release",release);
+    s.rejected("dock.arm",R"({"enabled":1})");
+    s.rejected("dock.arm",arm,false);
+    s.rejected("step",advance,false);
+    s.rejected("step",R"({"duration_s":61})");
+
+    // Explicitly withdraw authorization. Hulls remain separated when
+    // the two offset interface spheres first meet at T + 10 s.
+    CHECK(s.run("dock.arm",arm).at("dock").at("armed").kind=='t');
+    CHECK(s.run("dock.arm",R"({"enabled":false})").at("dock").at("armed").kind=='f');
+    const auto bounced=s.run("step",R"({"duration_s":12})").at("dock");
+    CHECK(bounced.at("locked").kind=='f' && bounced.at("hits").array.size()==1);
+    const auto& bounce=bounced.at("hits").array.front();
+    CHECK(bounce.at("first").string()=="port" && bounce.at("second").string()=="port");
+    CHECK(bounce.at("locked").kind=='f' && std::abs(bounce.at("time_s").numeric()-10.)<2.e-6);
+    CHECK(std::abs(bounce.at("closing_m_s").numeric()-.2)<1.e-9);
+    CHECK(std::abs(bounce.at("impulse_ns").numeric()-150.)<1.e-8);
+    CHECK(std::abs(bounced.at("gap_m").numeric()-.2)<1.e-6);
+    CHECK(std::abs(s.host.state().rows[0][3]+.05)<1.e-9 && s.host.time_s()==12.);
+    s.rejected("dock.release",release);
+
+    // Re-enter the same exercise, authorize near contact and reject an
+    // invalid step. The next successful step must retain that authorization.
+    s.run("load",docking);
+    CHECK(s.run("step",R"({"duration_s":9})").at("dock").at("hits").array.empty());
+    s.run("dock.arm",arm);
+    const auto id=s.host.handle("SC-01").world;
+    s.rejected("step",R"({"duration_s":0})");
+    s.rejected("dock.release",release);
+    CHECK(s.host.time_s()==9. && s.host.handle("SC-01").world==id);
+    const auto captured=s.run("step",advance).at("dock");
+    CHECK(captured.at("armed").kind=='f' && captured.at("locked").kind=='t');
+    CHECK(captured.at("hits").array.size()==1 && captured.at("hits").array[0].at("locked").kind=='t');
+    CHECK(std::abs(captured.at("hits").array[0].at("time_s").numeric()-10.)<2.e-6);
+    CHECK(std::abs(captured.at("gap_m").numeric())<1.e-6);
+    CHECK(s.host.time_s()==12. && s.mass("SC-01")==1000. && s.mass("SC-02")==1000.);
+    s.rejected("dock.arm",arm);
+    s.rejected("dock.release",R"({"confirmed":false})");
+    s.rejected("dock.release",release,false);
+    const auto held=s.run("step",advance).at("dock");
+    CHECK(held.at("hits").array.empty() && held.at("locked").kind=='t');
+    CHECK(std::abs(held.at("gap_m").numeric())<1.e-6 && s.host.time_s()==15.);
+    const auto separated=s.run("dock.release",release).at("dock");
+    CHECK(separated.at("locked").kind=='f' && separated.at("armed").kind=='f');
+    CHECK(std::abs(s.host.state().rows[1][3]-s.host.state().rows[0][3]-.2)<1.e-9);
+    s.rejected("dock.release",release);
+    const auto drift=s.run("step",advance).at("dock");
+    CHECK(drift.at("hits").array.empty() && std::abs(drift.at("gap_m").numeric()-.6)<1.e-6);
+    s.run("menu");
+    CHECK(s.host.state().ids.empty() && s.host.time_s()==0.);
+    s.run("load",ferry);
+    s.rejected("dock.arm",arm);
+    CHECK(s.app->permits("clock.step","","",""));
+}
+
+void steering(const Path& root) {
+    WorldSpec defaults;
+    defaults.contacts=true;
+    Session s(root,defaults);
+    s.run("load",ferry);
+    const auto initial=s.host.state();
+    const auto first=initial.ids.size()-2;
+    for (auto i:{first,first+1}) {
+        const auto& id=initial.ids[i];
+        const auto tags=JsonParser(s.app->describe(id).tags).parse();
+        CHECK(initial.rotational[i] && tags.at("rotational").kind=='t');
+        CHECK(tags.at("max_torque_nm").array[0].numeric()==20000.);
+        CHECK(tags.at("max_rate_deg_s").array[2].numeric()==45.);
+        const auto [x,y,z,w]=initial.orientations_xyzw[i];
+        const double r=std::sqrt(.5);
+        // Same 90-degree local pitch target on both ferries.
+        s.host.command("attitude","hold",s.host.handle(id),{r*(x+w),r*(y+z),r*(z-y),r*(w-x)});
+    }
+    s.run("step",R"({"duration_s":0.05})");
+    const auto turned=s.host.state();
+    for (auto i:{first,first+1}) {
+        const auto a=turned.angular_velocity_rad_s[i][0]/.05;
+        CHECK(std::abs(a-20000./initial.inertia_kg_m2[i][0])<1.e-10);
+    }
+    const std::string burn=R"({"body_id":"SC-01","generation":1,"mode":"manual",)"
+        R"("effective_s":0.25,"horizon_s":3,"nodes":[{"kind":"burn","id":"spin",)"
+        R"("frame":"body","at_s":0,"duration_s":2,"vector":[0,0,-120000]}]})";
+    const auto p=s.run("preview",burn);
+    CHECK(s.host.state().orientations_xyzw==turned.orientations_xyzw && s.mass("SC-01")==12000.);
+    CHECK(p.at("nodes").array.at(0).at("frame").string()=="body");
+    s.run("commit",confirmation(p));
+    auto trial=Host::fork(s.host.checkpoint());
+    for (const auto& time:p.at("times_s").array) trial.advance_to(time.numeric());
+    s.run("step",R"({"duration_s":3})");
+    const auto live=s.host.state(), branch=trial.state();
+    CHECK(live.inertia_kg_m2[first][0]<120000. && live.centers_m[first][2]<1.);
+    CHECK(std::abs(live.mass_kg[first]-p.at("mass_after_kg").numeric())<1.e-8);
+    const auto& last=p.at("tracks").array.back().at("states").array.back().array;
+    for (int j=0;j<6;++j) CHECK(std::abs(live.rows[first][j]-last[j].numeric())<(j<3?.002:1.e-6));
+    for (int j=0;j<4;++j)
+        CHECK(std::abs(live.orientations_xyzw[first][j]-branch.orientations_xyzw[first][j])<1.e-9);
+    for (int j=0;j<3;++j)
+        CHECK(std::abs(live.angular_velocity_rad_s[first][j]-branch.angular_velocity_rad_s[first][j])<1.e-9);
+}
+
+void application(const Path& root) {
+    WorldSpec defaults;
+    defaults.contacts=true;
+    Session s(root,defaults);
+    const auto catalog=s.run("catalog");
+    CHECK(!catalog.at("levels").array.empty() && !catalog.at("ships").array.empty());
+    CHECK(s.host.state().ids.empty());
+    const auto loaded=s.run("load",ferry);
+    CHECK(loaded.at("pilot").string()=="SC-01" && s.host.contacts_enabled());
+    CHECK(s.host.mods().size()==2 && s.mass("SC-01")==12000. && s.mass("SC-02")==12000.);
+    CHECK(!s.app->permits("body.remove","","","SC-01"));
+    CHECK(!s.app->permits("mod.command","propulsion","confirm","SC-01"));
+    CHECK(s.app->permits("mod.command","attitude","hold","SC-01"));
+    const auto old_handle=s.host.handle("SC-01");
+    s.rejected("load",R"({"level":"ferry","pilot_ship":"flight","custom_ship":)"
+                      R"({"dry_kg":-1,"fuel_kg":1500,"isp_s":400,"thrust_n":30000,"radius_m":3}})");
+    CHECK(s.host.handle("SC-01").world==old_handle.world);
+    s.rejected("preview",impulse,false);
+    const auto forecast=s.run("forecast",R"({"body_id":"SC-01","generation":1,"horizon_s":3})");
+    CHECK(!forecast.at("tracks").array.empty());
+    const auto preview=s.run("preview",impulse);
+    CHECK(preview.at("nodes").array.at(0).at("id").string()=="M0001");
+    CHECK(preview.at("mass_after_kg").numeric()<12000. && !preview.at("tracks").array.empty());
+    CHECK(s.host.time_s()==0. && s.mass("SC-01")==12000. && s.host.events(0,"impulse").empty());
+    const auto old_commit=confirmation(preview);
+    // The same level, body ID, generation, time and controller list receive
+    // a fresh world identity. A credential cannot survive that transition.
+    s.run("load",ferry);
+    CHECK(s.host.handle("SC-01").world!=old_handle.world);
+    s.rejected("commit",old_commit);
+    const auto fresh=s.run("preview",impulse);
+    const auto commit=confirmation(fresh);
+    s.rejected("commit","{\"confirmed\":false,\"token\":\""+fresh.at("token").string()+"\"}");
+    const auto accepted=s.run("commit",commit);
+    CHECK(accepted.at("revision").numeric()==1 && s.mass("SC-01")==12000.);
+    s.rejected("commit",commit);
+    s.run("step",R"({"duration_s":2})");
+    CHECK(s.host.time_s()==2. && s.host.events(0,"impulse").size()==1);
+    CHECK(std::abs(s.mass("SC-01")-fresh.at("mass_after_kg").numeric())<1.e-8);
+    const auto status=s.run("status",R"({"body_id":"SC-01","generation":1})");
+    CHECK(status.at("active").kind=='f' && status.at("consumed_kg").numeric()>0.);
+    CHECK(status.at("nodes").array.at(0).at("id").string()=="M0001");
+
+    s.run("load",R"({"level":"ferry","pilot_ship":"flight","custom_ship":)"
+                 R"({"dry_kg":3000,"fuel_kg":1500,"isp_s":400,"thrust_n":30000,"radius_m":3}})");
+    CHECK(s.mass("SC-01")==4500. && s.mass("SC-02")==12000.);
+    CHECK(s.host.time_s()==0. && s.host.events(0,"impulse").empty());
+    auto fit=impulse;
+    fit.replace(fit.find("manual"),6,"fit");
+    const auto powered=s.run("preview",fit);
+    CHECK(powered.at("tracks").array.size()==3 && powered.at("nodes").array.at(0).at("kind").string()=="burn");
+    CHECK(powered.at("nodes").array.at(0).at("duration_s").numeric()>0.);
+    s.run("commit",confirmation(powered));
+    s.run("step",R"({"duration_s":2})");
+    CHECK(s.host.events(0,"impulse").empty() && s.host.events(0,"force.end").size()==1);
+    CHECK(std::abs(s.mass("SC-01")-powered.at("mass_after_kg").numeric())<1.e-8);
+
+    // The solar deployment has a 30 m pair with two 14.5 m sphere hulls.
+    // Ask for half a metre of surface clearance and zero relative velocity.
+    s.run("load",R"({"level":"solar"})");
+    const auto arrival=s.run("preview",R"({"body_id":"SC-01","generation":1,"mode":"rendezvous",)"
+                             R"("effective_s":0.05,"target_id":"SC-02","clearance_m":0.5,"flight_s":20})");
+    CHECK(arrival.at("nodes").array.size()==2);
+    CHECK(s.host.time_s()==0. && s.host.events().empty());
+    s.run("commit",confirmation(arrival));
+    s.run("step",R"({"duration_s":20.05})");
+    const auto state=s.host.state();
+    const auto row=[&](const std::string& id) {
+        return state.rows.at(std::find(state.ids.begin(),state.ids.end(),id)-state.ids.begin());
+    };
+    const auto a=row("SC-01"), b=row("SC-02");
+    CHECK(std::abs(std::hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2])-29.5)<.05);
+    CHECK(std::hypot(a[3]-b[3],a[4]-b[4],a[5]-b[5])<.001);
+    CHECK(s.host.events(0,"impulse").size()==2 && s.host.events(0,"contact.begin").empty());
+    s.run("menu");
+    CHECK(s.host.state().ids.empty() && s.host.time_s()==0.);
+}
+} // namespace
+
+int main(int argc,char** argv) {
+    try {
+        CHECK(argc==2);
+        const auto root=std::filesystem::u8path(argv[1]);
+        no_jolt(root);
+        docking_exercise(root);
+        steering(root);
+        application(root);
+    } catch (const std::exception& error) {
+        std::cerr<<"Orbit application test failed: "<<error.what()<<'\n';
+        return 1;
+    }
+}
