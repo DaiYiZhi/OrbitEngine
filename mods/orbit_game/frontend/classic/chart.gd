@@ -441,6 +441,9 @@ func draw_paths() -> void:
 	if plot.valid:
 		plot_origin = reference_point
 		geometry.draw(self)
+	var center:=pivot+(eye-view.z*DIST)/unit_scale
+	if plot.valid and plot.rotating:
+		center=plot.axes.transposed()*(center-plot_origin)
 	for group in model.review.groups:
 		if not model.feed.replay.is_empty() or not model.review.event_frame.is_empty():
 			break
@@ -457,7 +460,8 @@ func draw_paths() -> void:
 			continue
 		if plot.valid and plot.rotating:
 			live = plot.axes.transposed()*model.feed.display_relative(group.id,plot.anchor)
-		var part := Sampling.display_group(group,plot.zero_shift if plot.valid and plot.rotating else reference_shift,model.feed.display_clock,live,span,size.y)
+		var part := Sampling.display_group(group,plot.zero_shift if plot.valid and plot.rotating else reference_shift,
+			model.feed.display_clock,live,span,size.y,center)
 		if not part.is_empty() and not plot.active():
 			part = model.orbit_window.trim(part)
 		if part.is_empty():
@@ -664,7 +668,7 @@ func present(state, axes: Basis, height_m: float, pan: Vector2, anchor_id: Strin
 	if port:
 		unit_scale = UNIT/3.0
 		pivot = self_point
-		eye = view*model.vec(model.feed.bodies[model.pilot].tags.port.position_m)*unit_scale
+		eye = view*model.port_arm(model.pilot,true)*unit_scale
 		var port_fov := clampf(64.0/port_zoom,12,105)
 		pixels = size.y*.5/tan(deg_to_rad(port_fov*.5))
 	# Extend the same lens under the HUD. Offset the near plane so the

@@ -9,7 +9,13 @@ var branch := "base"
 var fixed_branch := "base"
 var fixed_side := "left"
 var watched := {}
-var selection_track := ""
+## Only explicit line actions mutate watched. A one-shot group forecast
+## owns a snapshot of its requested IDs, independent of the live selection.
+var requested:Dictionary={}
+var hidden:Dictionary={}
+var line_revision:=0
+var show_future:=true
+var all_ships:=false
 var show_sky:=true
 var groups := []
 var draft := {}
@@ -21,6 +27,7 @@ var replay := {}
 var candidates := []
 var sticky := {}
 var event_frame := {}
+var _sky_cache:Dictionary={}
 
 
 func time() -> float:
@@ -128,28 +135,91 @@ func _history(id: String, ref: String, points: Dictionary) -> void:
 	_flush_history(id,xyz,times,true)
 
 
-func _visible_ids() -> Array:
-	# Fleet selection borrows a priority forecast without pinning a roster checkbox.
-	var ids := watched.keys()
-	if selection_track!="" and not watched.has(selection_track):
-		ids.append(selection_track)
-	return ids
+func set_line(id:String,enabled:bool) -> void:
+	line_revision+=1
+	if enabled:
+		hidden.erase(id)
+		watched[id]=true
+	else:
+		watched.erase(id)
+		hidden[id]=line_revision
+	if sticky.get("id")==id or not enabled:
+		leave()
+
+
+func clear_ship_lines(model) -> void:
+	line_revision+=1
+	# A draft temporarily replaces the displayed paths. Clear the stored
+	# forecast's lines too, so discarding the draft cannot bring them back.
+	for id in model.ship_ids:
+		if focused(id) or all_ships or model.future.requested.has(id) or model.future.all_ships:
+			hidden[id]=line_revision
+		watched.erase(id)
+	leave()
+
+
+func reveal_temporary(ids:Array,started:int) -> void:
+	# A paged request can finish after one row was hidden. Keep that edit
+	# without discarding the rest of this explicitly requested group.
+	for id in ids:
+		if hidden.get(id,0)<=started:
+			hidden.erase(id)
+	line_revision+=1
+
+
+func focused(id:String) -> bool:
+	return watched.has(id) or requested.has(id)
+
+
+func line_enabled(model,id:String) -> bool:
+	if hidden.has(id):
+		return false
+	if focused(id):
+		return true
+	if model.ships.has(id):
+		return show_sky and all_ships and model.feed.tracks.has(id)
+	return show_sky and (model.feed.tracks.has(id) or model.feed.sky_paths.has(id))
+
+
+func temporary_line(model,id:String) -> bool:
+	return model.ships.has(id) and not watched.has(id) and show_future and line_enabled(model,id)
 
 
 func _predicted_ids(model) -> Array:
-	var ids:=_visible_ids()
-	if show_sky:
-		for id in model.world_ids:
-			if (model.feed.tracks.has(id) or model.feed.sky_paths.has(id)) and not ids.has(id):
-				ids.append(id)
-	if show_sky and model.game.forecast_all and not model.times.is_empty():
-		# The context mesh draws unselected ships around the current primary.
-		# Use the regular time-aware path for other systems and references.
-		var context:bool=model.world_ids.has(model.reference) and not model.plot.active()
-		for id in model.ship_ids:
-			if model.feed.tracks.has(id) and (not context or model.primary(id)!=model.reference) and not ids.has(id):
-				ids.append(id)
+	var ids:Array=[]
+	if not show_future:
+		return ids
+	for id in model.world_ids:
+		if line_enabled(model,id):
+			ids.append(id)
+	var candidates:Array
+	if bulk_paths():
+		var interactive:Dictionary=watched.duplicate() if watched.size()<=32 else {}
+		for key in [model.pilot,model.selected,model.partner,model.plot.focus_ship]:
+			interactive[key]=true
+		candidates=interactive.keys()
+	else:
+		candidates=model.feed.tracks.keys()
+	for id in candidates:
+		if model.ships.has(id) and model.feed.tracks.has(id) and line_enabled(model,id) and not context_ship(model,id):
+			ids.append(id)
 	return ids
+
+
+func bulk_paths() -> bool:
+	return all_ships or requested.size()>32 or watched.size()>32
+
+
+func context_ship(model,id:String) -> bool:
+	# Both renderers consume the same visibility decision. The mesh only
+	# changes how visible lines are drawn and cannot revive a cached path.
+	if not show_future or not bulk_paths() or not line_enabled(model,id):
+		return false
+	if id==model.pilot or id==model.partner or id==model.selected or id==model.plot.focus_ship:
+		return false
+	if watched.has(id) and watched.size()<=32:
+		return false
+	return true
 
 
 func rebuild(model) -> void:
@@ -160,19 +230,17 @@ func rebuild(model) -> void:
 	var plot = model.get("plot")
 	if plot and plot.active():
 		var ids := _predicted_ids(model)
-		for id in [model.pilot,model.partner,model.analysis_ship()]:
-			if id!="" and id!=plot.anchor and not ids.has(id):
-				ids.append(id)
 		for id in ids:
 			if id!=plot.anchor:
 				add_relative(model,id,"base")
 	else:
+		for id in watched:
+			if feed.slots.has(id):
+				_history(id,ref,feed.lagrange.points)
 		var tracks := tracks_for(feed,"base",ref)
 		for id in _predicted_ids(model):
 			if not feed.slots.has(id):
 				continue
-			if watched.has(id) or selection_track==id:
-				_history(id,ref,feed.lagrange.points)
 			if id!=ref:
 				add_path(tracks_for(feed,"base",ref,id) if feed.sky_paths.has(id) else tracks,
 					id,ref,feed.scale,feed.display_clock,"base",feed.inertial_shift)
@@ -188,7 +256,7 @@ func refresh_draft(model) -> void:
 
 
 func _add_draft(model) -> void:
-	if draft.is_empty() or model.pilot=="":
+	if not show_future or draft.is_empty() or model.pilot=="" or hidden.has(model.pilot):
 		return
 	var feed = model.feed
 	var ref: String = model.reference
@@ -218,7 +286,7 @@ func refresh_history(model) -> void:
 		return
 	var predictions := groups.filter(func(group): return group.branch!="history")
 	groups.clear()
-	for id in _visible_ids():
+	for id in watched:
 		if model.feed.slots.has(id):
 			_history(id,model.reference,model.feed.lagrange.points)
 	groups.append_array(predictions)
@@ -227,10 +295,25 @@ func refresh_history(model) -> void:
 func add_path(tracks: Dictionary, id: String, ref: String, scale: float, since: float, path: String, frame: PackedFloat64Array) -> void:
 	if not tracks.has(id) or (ref!="" and not tracks.has(ref)):
 		return
-	for part in Sampling.segments(tracks,id,ref,scale,since,frame):
+	# Display-only Rail bundles are independent of the spacecraft forecast.
+	# Reuse geometry only while the exact same bundle and epoch are bound.
+	var cache:bool=path=="base" and tracks[id].get("sky_path",false) and (ref=="" or tracks[ref].get("sky_path",false))
+	if cache:
+		var old:Dictionary=_sky_cache.get(id,{})
+		if old.get("ref")==ref and old.since==since and old.scale==scale and old.frame==frame and is_same(old.tracks,tracks):
+			groups.append_array(old.parts)
+			return
+	var parts:=Sampling.segments(tracks,id,ref,scale,since,frame)
+	for part in parts:
 		part.id = id
 		part.branch = path
 		groups.append(part)
+	if cache:
+		_sky_cache[id]={"ref":ref,"since":since,"scale":scale,"frame":frame,"tracks":tracks,"parts":parts}
+
+
+func clear_sky_cache() -> void:
+	_sky_cache.clear()
 
 
 func tracks_for(feed, path: String, ref := "", subject := "", at:=NAN) -> Dictionary:
@@ -260,7 +343,7 @@ func sample_scene(model, path: String, t: float, shift := PackedFloat64Array([0.
 	var ref: String = model.reference
 	var result := {}
 	for id in tracks:
-		if feed.lagrange.points.has(id):
+		if not show_future or feed.lagrange.points.has(id) or not line_enabled(model,id):
 			continue
 		var a: PackedFloat64Array
 		if model.get("plot") and model.plot.active():

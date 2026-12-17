@@ -18,7 +18,11 @@ var reference := ""
 var partner := ""
 var pilot := ""
 var review = preload("res://mods/orbit_game/frontend/classic/review.gd").new()
-var pending_point := ""
+const FlightForecast=preload("res://mods/orbit_game/frontend/classic/flight_forecast.gd")
+var future=FlightForecast.new()
+var plan_ends:Dictionary={}
+var steering=preload("res://mods/orbit_game/frontend/classic/attitude_commands.gd").new()
+var fleet_selection=preload("res://mods/orbit_game/frontend/classic/fleet_selection.gd").new()
 var pending_direction := Vector3.ZERO
 var point_sequence := 0
 var event_log := []
@@ -104,11 +108,6 @@ func analysis_ship() -> String:
 	return ""
 
 
-func _watch(id: String) -> void:
-	if id!="":
-		review.watched[id]=true
-
-
 func primary(id: String) -> String:
 	var key = feed.bodies.get(id,{}).get("tags",{}).get("primary")
 	if key and feed.slots.has(key):
@@ -178,7 +177,6 @@ func pair_ready() -> bool:
 const Assets = preload("res://mods/orbit_game/frontend/classic/assets.gd")
 var targets: Dictionary = {}
 var tracked: Dictionary = {}
-var pending := {}
 var last_track := -INF
 var times := PackedFloat64Array()
 var sky_tracks:Dictionary={}
@@ -245,9 +243,9 @@ func begin(owner_mod) -> void:
 				image.generate_mipmaps()
 				appearance.current["body/"+id]={"albedo":ImageTexture.create_from_image(image)}
 	feed.lagrange.configure(self)
-	_watch(pilot)
-	if partner!="":
-		_watch(partner)
+	var path:String="user://orbit_game_test_formations_%s.json"%OS.get_process_id() if api._testing else fleet_selection.FILE
+	fleet_selection.begin(scene.level,ships,path)
+	fleet_selection.select([pilot])
 	sync()
 
 
@@ -294,7 +292,7 @@ func sync() -> void:
 		if feed.clock-last_future>.5:
 			review.refresh_history(self)
 			last_future=feed.clock
-	if not api.paused and not tracked.is_empty() and feed.clock-last_track>=.25 and api.idle():
+	if not api.paused and not steering.busy() and not tracked.is_empty() and feed.clock-last_track>=.25 and api.idle():
 		last_track=feed.clock
 		for id in tracked.keys():
 			if id!=pilot:
@@ -303,6 +301,7 @@ func sync() -> void:
 			var dir:=tracking_direction(target)
 			if dir.is_finite() and dir.length_squared()>.5:
 				command_direction(dir,target.kind=="align",target)
+	send_steering(true)
 
 
 func ports() -> Dictionary:
@@ -317,8 +316,8 @@ func ports() -> Dictionary:
 		return pair
 	var own:=pose(pilot)
 	var other:=pose(partner)
-	var first:=own*vec(a.port.position_m)
-	var second:=other*vec(b.port.position_m)
+	var first:=own*port_arm(pilot)
+	var second:=other*port_arm(partner)
 	var shift:Vector3=pos+first-second
 	var relative:Vector3=vel+(own*vec(attitude(pilot).omega)).cross(first)-(other*vec(attitude(partner).omega)).cross(second)
 	# Target interface +Z points outwards. The same frame resolves all
@@ -340,6 +339,13 @@ func ports() -> Dictionary:
 	return pair
 
 
+func port_arm(id:String,display:=false) -> Vector3:
+	var center:=vec(feed.frame.get("centers",{}).get(id,[0.,0.,0.]))
+	if display:
+		center=feed.motion.com(id,center)
+	return vec(feed.bodies[id].tags.port.position_m)-center
+
+
 static func vec(a: Array) -> Vector3:
 	return Vector3(a[0],a[1],a[2])
 
@@ -353,19 +359,48 @@ func refresh_track() -> void:
 	review.rebuild(self)
 
 
-func clear_prediction() -> void:
+func accept_route(receipt:Dictionary,preview:Dictionary) -> void:
+	# The receipt carries the newly committed revision before KIN1 arrives.
+	# Never promote another branch if the operator edited during the request.
+	future=FlightForecast.new()
+	var plan:Dictionary=receipt.result
+	plan_ends.erase(pilot)
+	if review.draft.has(pilot) and preview.get("plan_id")==plan.plan_id and preview.get("revision")==plan.revision:
+		plan_ends[pilot]=times[-1]
+		future.store(pilot,receipt,times,review.draft,forecast_fuel,plan.nodes,false,{pilot:true})
+	restore_forecast()
+
+
+func restore_forecast() -> void:
 	review.current()
 	review.draft={}
 	review.ideal={}
-	review.nodes=[]
-	feed.tracks=sky_tracks
+	review.nodes=future.markers
+	review.all_ships=future.all_ships
+	review.requested=future.requested
+	times=future.times
+	forecast_fuel=future.fuel
+	horizon=0. if times.is_empty() else times[-1]-feed.clock
+	feed.tracks=sky_tracks if times.is_empty() else future.paths
 	feed.forecast_revision+=1
-	times=PackedFloat64Array()
-	forecast_fuel=[]
 	refresh_track()
 
 
+func update_forecast() -> bool:
+	if future.expired(pilot,game.api.header,feed.clock):
+		future=FlightForecast.new()
+		if review.draft.is_empty():
+			restore_forecast()
+			return true
+	if not times.is_empty():
+		horizon=maxf(0.,times[-1]-feed.clock)
+		if review.time()<feed.clock:
+			review.current()
+	return false
+
+
 func bind_sky(paths:Dictionary) -> void:
+	review.clear_sky_cache()
 	var fresh:Dictionary={}
 	for id in paths:
 		fresh[id]=paths[id][id]
@@ -378,20 +413,31 @@ func bind_sky(paths:Dictionary) -> void:
 
 
 func bind_prediction(packet:Dictionary) -> void:
+	review.all_ships=false
+	review.requested={pilot:true}
 	times=PackedFloat64Array(packet.times_s)
 	forecast_fuel=packet.fuel_samples_kg
 	var shared:Dictionary={}
+	var impulses:Dictionary=packet.get("impulses",{})
 	for id in packet.reference_states:
 		shared[id]=track(packet.reference_states[id])
+		if impulses.get("references",{}).has(id):
+			feed.Sampling.split_impulses(shared[id],impulses.references[id],0.)
 	for path in packet.tracks:
 		var data:=shared.duplicate()
 		if not path.states.is_empty():
 			data[path.id]=track(path.states)
+			if shared.has(path.origin):
+				feed.Sampling.mark_sparse_arcs(data[path.id],shared[path.origin])
+			if impulses.has(path.kind):
+				feed.Sampling.split_impulses(data[path.id],impulses[path.kind],0.)
 		match path.kind:
 			"base": feed.tracks=data
 			"draft":
 				for id in packet.get("draft_states",{}):
 					data[id]=track(packet.draft_states[id])
+				if data.has(path.id) and not impulses.has(path.kind):
+					feed.Sampling.split_impulses(data[path.id],packet.get("nodes",[]),packet.effective_s)
 				review.draft=data
 			"ideal": review.ideal=data
 	review.nodes=[]
@@ -441,49 +487,64 @@ func command_roll(degrees:float) -> void:
 
 
 func hold(desired:Basis,tracking:={}) -> void:
-	if not can_aim() or pending_point!="" or not desired.is_finite():
+	if not can_aim() or not desired.is_finite():
 		return
 	var q:=desired.orthonormalized().get_rotation_quaternion()
 	var v:=[float(q.x),float(q.y),float(q.z),float(q.w)]
 	var mag:=sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]+v[3]*v[3])
 	for i in 4:
 		v[i]/=mag
-	pending_point=game.api.mod_command("attitude","hold",pilot,v)
-	if pending_point.is_empty():
-		notice.emit("姿态控制器不可用。")
-		return
 	pending_direction=-desired.z
-	pending={"id":pilot,"q":v,"tracking":tracking}
+	steering.queue(game.api,pilot,v,tracking)
 	point_sequence+=1
+	send_steering()
 
 
 func stop_hold() -> void:
-	if not can_aim() or not pending_point.is_empty():
+	if not feed.ready or pilot=="" or game.level.has("dock") or not game.api.commands.has("attitude.stop"):
 		return
-	pending_point=game.api.mod_command("attitude","stop",pilot,[])
-	pending={"id":pilot}
+	if game._cruise:
+		game._stop_seek()
+	tracked.erase(pilot)
+	pending_direction=-basis_for(pilot).z
+	steering.queue(game.api,pilot)
 	point_sequence+=1
+	send_steering()
+
+
+func send_steering(after_frame:=false) -> void:
+	if not steering.dispatch(game.api,after_frame):
+		notice.emit("姿态控制器不可用。")
 
 
 func reply(packet:Dictionary) -> void:
-	if pending_point=="" or pending_point!=packet.request_id:
+	var pending:Dictionary=steering.receive(packet)
+	if pending.is_empty():
 		return
-	pending_point=""
+	if pending.has("pause_failed"):
+		notice.emit("未能暂停仿真，姿态指令未发送。")
+		game._refresh()
+		return
 	var id:String=pending.id
 	if packet.ok:
-		if pending.has("q"):
+		if not pending.q.is_empty():
 			targets[id]=pending.q
 		else:
 			targets.erase(id)
+			notice.emit("已解除姿态控制，保留当前角速度。")
 		tracked.erase(id)
-		if not pending.get("tracking",{}).is_empty():
+		if not steering.busy() and not pending.tracking.is_empty() and id==pilot:
 			tracked[id]=pending.tracking
+		if steering.resume_pending and not steering.busy():
+			if game.api.paused and not game.at_limit() and game._clock_request=="" and game._pending=="":
+				game._clock_request=steering.resume(game.api)
+			else:
+				steering.cancel_resume()
 	else:
 		notice.emit("姿态命令被拒绝。")
 	if feed.frame.get("attitudes",{}).has(id):
 		var item:Dictionary=feed.frame.attitudes[id]
 		item.goal=targets.get(id,item.q)
 		item.tracking=tracked.get(id,{})
-	pending.clear()
 	game.ui.update_values()
 	game.ui.field.refresh()

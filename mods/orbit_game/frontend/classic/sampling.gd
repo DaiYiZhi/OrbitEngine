@@ -73,6 +73,64 @@ static func bind_pair(tracks: Dictionary, ids: Array, data: PackedFloat64Array, 
 	return true
 
 
+## The solver returns the right limit at an impulse. Reconstruct the incoming
+## tangent only at an exact matching sample, leaving timeline and fuel intact.
+static func split_impulses(track:Dictionary,nodes:Array,epoch:float) -> void:
+	var kicks:Dictionary={}
+	for node in nodes:
+		if node.kind!="impulse":
+			continue
+		var t:float=epoch+float(node.at_s)
+		var dv:PackedFloat64Array=kicks.get(t,PackedFloat64Array([0.,0.,0.]))
+		for k in 3:
+			dv[k]+=node.vector[k]
+		kicks[t]=dv
+	if kicks.is_empty():
+		return
+	var raw:PackedFloat64Array=track.a
+	var split:=PackedFloat64Array()
+	var start:=0
+	for i in range(7,raw.size(),7):
+		if not kicks.has(raw[i]):
+			continue
+		split.append_array(raw.slice(start,i+7))
+		for k in 3:
+			split[split.size()-3+k]-=kicks[raw[i]][k]
+		start=i
+	split.append_array(raw.slice(start))
+	track.a=split
+
+
+## A bounded transfer preview may span thousands of revolutions while waiting
+## for departure. Never interpolate an unresolved orbit as a single giant loop.
+static func mark_sparse_arcs(track:Dictionary,primary:Dictionary) -> void:
+	var a:PackedFloat64Array=track.a
+	var b:PackedFloat64Array=primary.a
+	if a.size()>b.size():
+		return
+	var gaps:Array=[]
+	for i in range(0,a.size()-7,7):
+		if a[i]!=b[i] or a[i+7]!=b[i+7]:
+			return
+		var dt:=a[i+7]-a[i]
+		var r2:=0.
+		var v2:=0.
+		var end_r2:=0.
+		var end_v2:=0.
+		for k in range(i+1,i+4):
+			r2+=(a[k]-b[k])**2
+			v2+=(a[k+3]-b[k+3])**2
+			end_r2+=(a[k+7]-b[k+7])**2
+			end_v2+=(a[k+10]-b[k+10])**2
+		# A resolved fast departure can have a large speed/radius ratio at
+		# one end. Require both ends to be undersampled before dropping it.
+		if r2>0. and end_r2>0. and dt*dt*v2>r2*4. and dt*dt*end_v2>end_r2*4.:
+			gaps.append([a[i],a[i+7]])
+	if not gaps.is_empty():
+		track.gaps=gaps
+		track.ordered_gaps=true
+
+
 static func preview_tracks(preview: Dictionary) -> Dictionary:
 	var tracks := {}
 	var times: Array = preview.get("times_s", [])
@@ -107,6 +165,17 @@ static func preview_tracks(preview: Dictionary) -> Dictionary:
 
 
 static func _gap(track: Dictionary, start: float, end: float) -> bool:
+	if track.get("ordered_gaps",false):
+		var gaps:Array=track.gaps
+		var lo:=0
+		var hi:=gaps.size()
+		while lo<hi:
+			var mid:=(lo+hi)/2
+			if gaps[mid][1]<=start:
+				lo=mid+1
+			else:
+				hi=mid
+		return lo<gaps.size() and end>gaps[lo][0]
 	for gap in track.get("gaps",[]):
 		if start < gap[1] and end > gap[0]:
 			return true
@@ -239,7 +308,7 @@ static func translated(p, q, scale: float, shift: PackedFloat64Array) -> Vector3
 
 
 static func rebase(group: Dictionary, shift: PackedFloat64Array) -> PackedVector3Array:
-	if group.has("shift") and group.shift == shift:
+	if group.has("display") and group.get("shift")==shift:
 		return group.display
 	var raw: PackedFloat64Array = group.xyz
 	var vertices := PackedVector3Array()
@@ -257,13 +326,12 @@ static func _append(group: Dictionary, t: float, xyz: PackedFloat64Array) -> voi
 	group.times.append(t)
 
 
-## A display request returns each Rail body and its reference on exactly
-## the same grid. Subtract in FP64 directly instead of sorting the same
-## knots twice and binary-searching every point of a long trajectory.
-static func _sky_segment(base:Dictionary,id:String,since:float) -> Dictionary:
-	if base.has("sample_at") or base.has("supports") or not base.track.get("sky_path",false):
+## Synchronized state columns can skip sorting, merging and binary searches.
+## Keep the general path for gaps, jumps and independent reference timelines.
+static func _shared_segment(base:Dictionary,id:String,since:float) -> Dictionary:
+	if base.has("sample_at") or base.has("supports") or base.has("origin_scale") or not base.frame.is_empty():
 		return {}
-	if not base.frame.is_empty() or (not base.origin.is_empty() and not base.origin.get("sky_path",false)):
+	if base.track.get("stride",0)!=7 or base.origin.get("stride",7)!=7 or base.track.has("gaps") or base.origin.has("gaps"):
 		return {}
 	var a:PackedFloat64Array=base.track.a
 	var b:PackedFloat64Array=base.origin.get("a",PackedFloat64Array())
@@ -271,19 +339,23 @@ static func _sky_segment(base:Dictionary,id:String,since:float) -> Dictionary:
 		return {}
 	var times:=PackedFloat64Array()
 	var xyz:=PackedFloat64Array()
+	var velocity:=PackedFloat64Array()
 	times.resize(a.size()/7)
 	xyz.resize(times.size()*3)
+	velocity.resize(xyz.size())
 	for i in times.size():
 		var at:=i*7
 		times[i]=a[at]
-		if not b.is_empty() and b[at]!=a[at]:
+		if not is_finite(a[at]) or (at and a[at]<=a[at-7]) or (not b.is_empty() and b[at]!=a[at]):
 			return {}
 		for k in 3:
 			xyz[3*i+k]=(a[at+1+k]-(0. if b.is_empty() else b[at+1+k]))*base.scale
+			velocity[3*i+k]=(a[at+4+k]-(0. if b.is_empty() else b[at+4+k]))*base.scale
 	base.id=id
 	base.branch="base"
 	base.times=times
 	base.xyz=xyz
+	base.velocity=velocity
 	return base
 
 
@@ -293,7 +365,7 @@ static func segments(tracks: Dictionary, id: String, ref: String, scale: float, 
 	var base := projection if not projection.is_empty() else _basis(tracks,id,ref,scale,frame)
 	if base.is_empty():
 		return result
-	var sky:=_sky_segment(base,id,since)
+	var sky:=_shared_segment(base,id,since)
 	if not sky.is_empty():
 		result.append(sky)
 		return result
@@ -320,9 +392,6 @@ static func segments(tracks: Dictionary, id: String, ref: String, scale: float, 
 	base.id = id
 	base.branch = "base"
 	var group := {}
-	var steps := 1
-	if times.size() > 1 and not track.get("sky_path",false) and track.stride == 7 and origin.get("stride",7) == 7:
-		steps = clampi(ceili(240.0/times.size()),1,12)
 	for i in range(1,times.size()):
 		var start: float = times[i-1]
 		var end: float = times[i]
@@ -343,15 +412,6 @@ static func segments(tracks: Dictionary, id: String, ref: String, scale: float, 
 			group = {}
 			continue
 		var first: bool = group.times.size()==1
-		for j in range(1,steps):
-			var t := lerpf(start,end,float(j)/steps)
-			var mid := _relative(base,t,"right")
-			if mid.is_empty():
-				group = {}
-				break
-			_append(group,t,mid)
-		if group.is_empty():
-			continue
 		_append(group,end,q)
 		if first:
 			result.append(group)
@@ -371,33 +431,49 @@ static func _point(group: Dictionary, t: float, side: String) -> Vector3:
 
 ## Draw and pick the very same time slice. Preserve the incoming grid and
 ## exact event knots for readouts, even while the display clock is delayed.
-static func display_group(group: Dictionary, shift: PackedFloat64Array, now: float, live: Vector3, span: float, height: float) -> Dictionary:
+static func display_group(group: Dictionary, shift: PackedFloat64Array, now: float, live: Vector3, span: float,
+		height: float, center:=Vector3.ZERO) -> Dictionary:
 	var times: PackedFloat64Array = group.times
 	if times.is_empty():
 		return {}
 	var history: bool = group.branch == "history"
 	if (history and times[0]>=now) or (not history and times[-1]<=now):
 		return {}
-	var points := rebase(group,shift)
 	if history:
+		var history_points := rebase(group,shift)
 		# Never extend a prior history strip through a cut or missing reference.
 		if times[-1]<=now and (not group.ongoing or times[-1]==now):
 			return group
 		var stop := times.bsearch(now)
-		var clipped := {"branch":"history","id":group.id,"display":points.slice(0,stop)}
+		var clipped := {"branch":"history","id":group.id,"display":history_points.slice(0,stop)}
 		clipped.display.append(live)
 		return clipped
+	# Flatten each continuous strip independently. Never bridge an impulse or
+	# a missing reference. Keep picking on exactly the vertices sent to draw.
+	var extent := maxf(span,1.e-12)
+	var tolerance:=extent*.45/maxf(1.,height)
+	var points:PackedVector3Array
+	if group.track.get("stride",4)==7 or group.origin.get("stride",4)==7:
+		var detail:=_curve(group,tolerance,shift,center,extent)
+		times=detail.times
+		points=rebase(detail,shift)
+		group.shift=detail.shift
+	else:
+		points=rebase(group,shift)
 	if times[0]>now:
-		# A gap before a later strip must stay empty.
-		return group
+		var future:=group.duplicate()
+		future.times=times
+		future.display=points
+		return future
 	var cached: Dictionary = group.get("clip",{})
-	if not cached.is_empty() and cached.live_at==now and cached.shift==shift and cached.span==span and cached.height==height and cached.live==live:
+	if not cached.is_empty() and cached.live_at==now and cached.shift==shift and cached.span==span and cached.height==height and cached.live==live and cached.center==center:
 		return cached
 	group.erase("clip")
 	var part := group.duplicate()
 	part.live_at = now
 	part.span = span
 	part.height = height
+	part.center = center
 	part.live = live
 	if group.branch in ["draft","ideal"]:
 		# A draft is a separate branch. Its anchor comes from its own state.
@@ -405,8 +481,7 @@ static func display_group(group: Dictionary, shift: PackedFloat64Array, now: flo
 	var first := times.bsearch(now,false)
 	var prefix := PackedVector3Array([live])
 	var stamps := PackedFloat64Array([now])
-	var extent := maxf(span,1.e-12)
-	if live.length_squared() < 16.*extent*extent:
+	if live.is_finite() and live.distance_squared_to(center) < 16.*extent*extent:
 		# At ship scale, the first 20 s knot can be kilometres behind the
 		# eye. Keep a small visible neighborhood, then subdivide just that
 		# arc using a bounded chord-error test at the focal plane.
@@ -417,32 +492,156 @@ static func display_group(group: Dictionary, shift: PackedFloat64Array, now: flo
 		if short:
 			stop = lerpf(now,stop,extent/chord)
 			next = _point(group,stop,"right")
+			if not next.is_finite():
+				stop=now
 		if stop>now:
-			if group.track.stride == 7 or group.origin.get("stride",4) == 7:
-				_refine_head(group,prefix,stamps,now,stop,live,next,extent*.45/maxf(1.,height),0)
+			if group.track.get("stride",4) == 7 or group.origin.get("stride",4) == 7:
+				_refine_head(group,prefix,stamps,now,stop,live,next,tolerance,0)
 			if short and stop<times[first]:
 				prefix.append(next)
 				stamps.append(stop)
-	# Refine visible Rail chords at the current zoom. Drawing and picking
-	# share the same additional Hermite vertices and their true timestamps.
-	if group.track.get("sky_path",false) and live.length_squared()<16.*extent*extent:
-		var tolerance:=extent*.45/maxf(1.,height)
-		prefix.append(points[first])
-		stamps.append(times[first])
-		for i in range(first+1,times.size()):
-			var a:=points[i-1]
-			var b:=points[i]
-			if a.distance_squared_to(b)>tolerance*tolerance*4. and minf(a.length_squared(),b.length_squared())<16.*extent*extent:
-				_refine_head(group,prefix,stamps,times[i-1],times[i],a,b,tolerance,0)
-			prefix.append(b)
-			stamps.append(times[i])
-	else:
-		prefix.append_array(points.slice(first))
-		stamps.append_array(times.slice(first))
+	prefix.append_array(points.slice(first))
+	stamps.append_array(times.slice(first))
 	part.display = prefix
 	part.times = stamps
 	group.clip = part
 	return part
+
+
+## Use two interior samples so a change of curvature at the midpoint cannot
+## hide an S-shaped arc. All differences are taken before the Vector3 cast.
+static func _curve(group:Dictionary,tolerance:float,shift:PackedFloat64Array,center:Vector3,extent:float) -> Dictionary:
+	var level:=floori(log(tolerance)/log(2.))
+	var origin:=PackedFloat64Array([center.x-shift[0],center.y-shift[1],center.z-shift[2]])
+	if group.has("curve") and group.curve.level==level:
+		var prior:PackedFloat64Array=group.curve.origin
+		if absf(prior[0]-origin[0])<extent and absf(prior[1]-origin[1])<extent and absf(prior[2]-origin[2])<extent:
+			return group.curve
+	var times:PackedFloat64Array=group.times
+	var raw:PackedFloat64Array=group.xyz
+	var result:={"level":level,"origin":origin,"times":PackedFloat64Array(),"xyz":PackedFloat64Array()}
+	if group.has("velocity"):
+		_shared_curve(result,times,raw,group.velocity,pow(2.,level),extent*6.)
+		group.curve=result
+		return result
+	var a:=raw.slice(0,3)
+	_append(result,times[0],a)
+	var limit:=pow(2.,level)
+	# Reserve all original knots. Only the extra display vertices are bounded.
+	var extra:=8192
+	for i in range(1,times.size()):
+		var b:=raw.slice(3*i,3*i+3)
+		var before:int=result.times.size()
+		if extra>0:
+			_subdivide(group,result,times[i-1],times[i],a,b,limit,0,extra,extent*6.)
+		extra-=result.times.size()-before
+		_append(result,times[i],b)
+		a=b
+	group.curve=result
+	return result
+
+
+## For a cubic Hermite segment, the maximum norm of the second derivative
+## occurs at an endpoint. Chord error on n equal pieces is at most M/(8 n²).
+static func _shared_curve(out:Dictionary,t:PackedFloat64Array,x:PackedFloat64Array,v:PackedFloat64Array,
+		tolerance:float,radius:float) -> void:
+	var extra:=8192
+	var origin:PackedFloat64Array=out.origin
+	var points:=PackedFloat64Array()
+	var knots:=PackedFloat64Array()
+	var last:=0
+	for i in range(1,t.size()):
+		var j:=3*i
+		var dt:=t[i]-t[i-1]
+		var outside:=false
+		var a:=0.
+		var b:=0.
+		for k in range(j,j+3):
+			var u:=v[k-3]*dt
+			var w:=v[k]*dt
+			var left:=x[k-3]-origin[k-j]
+			var right:=x[k]-origin[k-j]
+			if minf(minf(left,right),minf(left+u/3.,right-w/3.))>radius or maxf(maxf(left,right),maxf(left+u/3.,right-w/3.))< -radius:
+				outside=true
+				break
+			var chord:=6.*(x[k]-x[k-3])
+			var d0:=chord-4.*u-2.*w
+			var d1:=-chord+2.*u+4.*w
+			a+=d0*d0
+			b+=d1*d1
+		if outside or maxf(a,b)<=64.*tolerance*tolerance:
+			continue
+		var steps:=clampi(ceili(sqrt(sqrt(maxf(a,b))/(8.*tolerance))),1,mini(256,extra+1))
+		if steps<=1:
+			continue
+		if i>last:
+			points.append_array(x.slice(last*3,j))
+			knots.append_array(t.slice(last,i))
+		last=i
+		for step in range(1,steps):
+			var u:=float(step)/steps
+			knots.append(t[i-1]+u*dt)
+			for k in range(j,j+3):
+				points.append(x[k-3]+(x[k]-x[k-3])*u*u*(3.-2.*u)+dt*u*(1.-u)*((1.-u)*v[k-3]-u*v[k]))
+		extra-=steps-1
+		if extra==0:
+			break
+	if last==0:
+		out.xyz=x
+		out.times=t
+	else:
+		points.append_array(x.slice(last*3))
+		knots.append_array(t.slice(last))
+		out.xyz=points
+		out.times=knots
+
+
+static func _subdivide(group:Dictionary,out:Dictionary,ta:float,tb:float,a:PackedFloat64Array,
+		b:PackedFloat64Array,tolerance:float,depth:int,budget:int,radius:float) -> void:
+	var mid:=ta+(tb-ta)*.5
+	if depth>=8 or mid<=ta or mid>=tb or budget<=0:
+		return
+	# Do not spend the entire detail budget at the start of a distant
+	# trajectory. A chord crossing the field must still be considered.
+	var origin:PackedFloat64Array=out.origin
+	var chord:=maxf(absf(b[0]-a[0]),maxf(absf(b[1]-a[1]),absf(b[2]-a[2])))
+	var reach:=radius+2.*chord
+	if absf(a[0]-origin[0])>reach or absf(a[1]-origin[1])>reach or absf(a[2]-origin[2])>reach:
+		# Close endpoints can still enclose a large loop. For a cubic,
+		# reject only when all four Bézier controls lie beyond the same face.
+		if not group.has("sample_at") and not group.has("supports"):
+			var va:=_relative(group,ta,"right",true)
+			var vb:=_relative(group,tb,"left",true)
+			if va.size()==6 and vb.size()==6:
+				var h:=(tb-ta)/3.
+				for k in 3:
+					var x:=a[k]-origin[k]
+					var y:=b[k]-origin[k]
+					var c:=x+va[k+3]*h
+					var d:=y-vb[k+3]*h
+					if minf(minf(x,y),minf(c,d))>radius or maxf(maxf(x,y),maxf(c,d))< -radius:
+						return
+		elif depth>0:
+			return
+	var error:=0.
+	for u in [.25,.75]:
+		var p:=_relative(group,lerpf(ta,tb,u),"right")
+		if p.size()<3:
+			return
+		var squared:=0.
+		for k in 3:
+			var d:float=(p[k]-a[k])-u*(b[k]-a[k])
+			squared+=d*d
+		error=maxf(error,squared)
+	if error<=tolerance*tolerance*.25:
+		return
+	var point:=_relative(group,mid,"right")
+	if point.size()<3:
+		return
+	var before:int=out.times.size()
+	_subdivide(group,out,ta,mid,a,point,tolerance,depth+1,(budget-1)/2,radius)
+	_append(out,mid,point)
+	_subdivide(group,out,mid,tb,point,b,tolerance,depth+1,budget-(out.times.size()-before),radius)
 
 
 static func _refine_head(group: Dictionary, points: PackedVector3Array, times: PackedFloat64Array,

@@ -2,7 +2,9 @@
 
 #include <orbit/host.hpp>
 #include "mission.hpp"
+#include <atomic>
 #include <variant>
+#include <map>
 #include <set>
 #include <utility>
 
@@ -35,6 +37,7 @@ struct Sample {
     // A fleet proposal changes more than the controlled vessel.
     std::vector<std::pair<std::string,orbit::Row>> fleet_context{};
     bool has_baseline=true;
+    std::vector<std::pair<std::string,double>> watched_masses{};
 };
 
 enum class Avoidance { Surfaces, All, Off };
@@ -55,6 +58,24 @@ struct Journey {
     orbit_planner::SearchOptions search{};
     Avoidance avoidance=default_avoidance;
     orbit_planner::AssistOptions assists{};
+    std::map<std::string,orbit_planner::AssistOptions> departure_options{};
+};
+
+// Selection is independent of the pilot. Each member keeps its own hardware,
+// departure primary, maneuver nodes and absolute departure/arrival epochs.
+struct MemberFlight {
+    orbit::Handle body;
+    std::string error;
+    double departure_s{},arrival_s{},delta_v_m_s{},fuel_kg{},remaining_kg{},altitude_m{};
+    std::vector<Node> nodes;
+    std::vector<std::string> via;
+};
+struct FormationReview {
+    std::string token,target;
+    double altitude_m{};
+    bool capture{};
+    Avoidance avoidance{};
+    std::vector<MemberFlight> flights;
 };
 
 struct Meeting {
@@ -90,6 +111,9 @@ struct Proposal {
     double altitude_m{}, miss_m{}, relative_speed_m_s{};
     double total_fuel_kg{}; // whole fleet for fleet previews, otherwise the pilot
     std::vector<Node> nodes;  // replacement suffix, empty for abort
+    // Absolute-time drawing events are independent of the editable suffix.
+    std::vector<Node> base_impulses{}, draft_impulses{}, ideal_impulses{};
+    std::map<std::string,std::vector<Node>> reference_impulses{};
     std::vector<Sample> samples;
     std::vector<Encounter> encounters;
     std::size_t candidates{};
@@ -132,6 +156,8 @@ struct SearchStatus {
     std::size_t rejected_budget{},rejected_contact{},rejected_geometry{},rejected_correction{};
     std::optional<MeetingWindow> window{};
     std::size_t omitted_ships{};
+    std::size_t members{},completed{};
+    bool checking_contacts{};
 };
 
 struct Status {
@@ -145,14 +171,39 @@ struct Status {
 std::vector<Sample> forecast(const orbit::Host&, const Craft&, double horizon_s,
                              std::size_t intervals = 96);
 
-// The cursor owns exactly one fork for all pages and all selected bodies.
+struct ForecastPage {
+    std::string bytes;
+    std::size_t samples{}, gaps{};
+    double progress{};
+    bool more=true;
+};
+
+// A cursor owns its prediction world, never a reference to the live host.
 class Forecast {
 public:
-    Forecast(const orbit::Host&,const Craft&,double horizon_s,std::size_t intervals);
+    using Sampler=bool (orbit::Host::*)(double,double,std::vector<orbit::Row>&,std::vector<double>&);
+    Forecast(const orbit::Host&,const Craft&,double horizon_s,std::size_t intervals,
+             const std::vector<Node>& scheduled={},bool adaptive=false,Sampler sampler=nullptr);
     ~Forecast();
     std::vector<Sample> next();
+    ForecastPage block(const std::atomic<bool>& stop);
+    const std::vector<std::string>& columns() const;
+    void set_primaries(const std::map<std::string,std::string>&);
+    void validate(const orbit::Host&) const;
     bool done() const;
     double progress() const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Integration and block preparation use a bounded producer queue. Only the
+// session thread touches a live host or sends application replies.
+class ForecastStream {
+public:
+    explicit ForecastStream(std::unique_ptr<Forecast>);
+    ~ForecastStream();
+    ForecastPage poll(const orbit::Host&);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -179,11 +230,16 @@ public:
                         double clearance_m, double flight_s, const Meeting& settings={});
     Proposal abort(orbit::Host&, const Craft&, double boundary_s);
     std::string start_search(const orbit::Host&,const Craft&,SearchTask);
+    std::string start_formation(const orbit::Host&,std::vector<Craft>,Journey);
+    const FormationReview& formation_review(const orbit::Host&,const std::string& id,bool issue=true);
+    void confirm_formation(orbit::Host&,const std::string& id,const std::string& token,
+                           bool confirmed,const std::vector<std::string>& selected);
     std::string review_cell(const orbit::Host&,const std::string& id,std::size_t index);
     SearchStatus poll_search(const orbit::Host&,const std::string& id,bool stop);
     Proposal select(const orbit::Host&,const std::string& id,std::size_t index);
     Status confirm(orbit::Host&, const Craft&, const std::string& token, bool confirmed);
     Status status(const orbit::Host&, const Craft&) const;
+    std::map<std::string,std::vector<Node>> watched_nodes(const Craft&,double now,double end) const;
     std::set<double> cruise_stops(const orbit::Host&,double end_s) const;
     double next_cruise_stop(const orbit::Host&,double target) const;
     void invalidate();

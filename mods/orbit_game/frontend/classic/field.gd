@@ -8,6 +8,7 @@ const DIM := Color("#bcc6d0")
 const DEG := PI/180
 signal edited
 signal picked(id: String)
+signal fleet_picked(ids:Array,toggle:bool)
 signal actions(ids: Array, at: Vector2, right: bool)
 signal cursor_changed
 var origin := Vector2.ZERO
@@ -40,7 +41,6 @@ var zoom := 1.0
 var pan := Vector2.ZERO
 var span := 0.0
 var goal := 0.0
-var last_view := Basis.IDENTITY
 var exterior_view := Basis.IDENTITY
 var focus := ""
 var hits := {}
@@ -98,10 +98,16 @@ func _ready() -> void:
 	guide_switch.pressed.connect(cycle_guides)
 	guide_switch.hide()
 	integrated_switch.focus_mode = Control.FOCUS_NONE
-	integrated_switch.tooltip_text = "在已预测的轨迹中切换全部或关注对象。要同时计算整支船队，请在预测周期里选全部飞船和星体。"
+	integrated_switch.tooltip_text = "切换全部、关注、关闭。关闭只隐藏未来轨迹，保留预测和机动。Tab 名册「线」列可逐艘开关。"
 	integrated_switch.pressed.connect(func():
-		set_context(not near.context_paths.enabled)
+		if not model.review.show_future:
+			set_context(true)
+		elif near.context_paths.enabled:
+			set_context(false)
+		else:
+			set_paths_visible(false)
 		model.refresh_track()
+		edited.emit()
 		refresh())
 	set_context(true)
 	integrated_switch.hide()
@@ -111,7 +117,18 @@ func set_context(enabled: bool) -> void:
 	near.context_paths.enabled = enabled
 	if model:
 		model.review.show_sky=enabled
-	integrated_switch.text = "未来轨迹 · "+("全部" if enabled else "关注")
+	set_paths_visible(true)
+
+
+func set_paths_visible(on:bool) -> void:
+	if model:
+		if model.review.show_future!=on:
+			model.review.line_revision+=1
+		model.review.show_future=on
+		model.review.leave()
+	node_hits.clear()
+	preview_hits.clear()
+	integrated_switch.text = "未来轨迹 · "+(("全部" if near.context_paths.enabled else "关注") if on else "关")
 
 
 func set_guides(index: int) -> void:
@@ -198,6 +215,29 @@ func focus_on(id: String) -> void:
 	remember_view()
 	near.frame_pair = false
 	fly(near.local_extent(id) if id!="" else near.full_extent(),id)
+
+
+func frame_selection(ids:Array) -> void:
+	if ids.is_empty():
+		return
+	if ids.size()==1:
+		focus_on(ids[0])
+		return
+	# Subtract the first ship in FP64 before computing the local bounding box.
+	var anchor:String=ids[0]
+	var bounds:=AABB()
+	var radius:=0.
+	for id in ids:
+		var p:Vector3=model.feed.display_relative(id,anchor)
+		if not p.is_finite():
+			return
+		bounds=bounds.expand(p)
+		radius=maxf(radius,model.hull_radii.get(id,0.))
+	remember_view()
+	near.frame_pair=false
+	fly((bounds.size.length()+2.*radius)*1.6*maxf(1.,size.y/maxf(1.,size.x)),anchor)
+	near.focus_offset=bounds.get_center()
+	refresh()
 
 
 func frame_orbit(id: String) -> void:
@@ -366,9 +406,8 @@ func refresh() -> void:
 	if miniature.visible:
 		var pose: Basis = model.body()
 		var hull: Dictionary = model.hull_for(model.subject())
-		if pose != last_pose or last_view != camera or hull!=last_hull:
+		if pose != last_pose or hull!=last_hull:
 			last_pose = pose
-			last_view = camera
 			last_hull = hull
 			miniature.show_attitude(pose,pose,hull)
 	cube.axes = model.plot.axes if model.plot.valid else model.axes()
@@ -421,6 +460,10 @@ func draw_overlay() -> void:
 		return
 	if not model.port_view:
 		draw_scene()
+	if grabbed=="fleet":
+		var rect:=Rect2(origin,preview_cursor-origin).abs()
+		overlay.draw_rect(rect,Color("#62e8d924"))
+		overlay.draw_rect(rect,Color("#62e8d9"),false,1.5)
 
 
 func mark(q: Vector2, title: String, col: Color, d: Vector2) -> void:
@@ -512,10 +555,8 @@ func draw_scene() -> void:
 		if not interactive.has_point(p):
 			continue
 		hits[key] = p
-		var bucket := Vector2i(p/30.)
-		if not pick_cells.has(bucket):
-			pick_cells[bucket] = []
-		pick_cells[bucket].append(key)
+		if model.fleet_selection.members.has(key):
+			overlay.draw_arc(p,7.,0.,TAU,12,Color("#62e8d9"),1.5,true)
 		if item.radius>30.:
 			large_disks.append(key)
 		if item.ship and not priority and item.radius<2:
@@ -571,18 +612,23 @@ func draw_scene() -> void:
 	if not review.event_frame.is_empty():
 
 		return
+	var node_branch:="base" if review.draft.is_empty() else "draft"
 	for n in review.nodes:
+		if not review.show_future or not review.line_enabled(model,model.pilot):
+			break
 		if n.get("body_id",model.pilot) != model.pilot:
 			continue
 		for edge in [0.,float(n.get("duration_s",0))]:
 			if not n.has("time_s"):
 				continue
 			var t: float = n.time_s+edge
-			var point: Vector3 = near.sample_point(model.pilot,t,"left","draft")
+			if t<model.feed.display_clock:
+				continue
+			var point: Vector3 = near.sample_point(model.pilot,t,"left",node_branch)
 			if point.is_finite():
 				var p: Vector2 = near.anchor(point)
 				if get_rect_local().has_point(p):
-					node_hits.append({"time":t,"point":p,"branch":"draft","id":model.pilot,"lap":0})
+					node_hits.append({"time":t,"point":p,"branch":node_branch,"id":model.pilot,"lap":0})
 					mark(p,n.get("node_id","节点")+(" 结束" if edge>0 else ""),AMBER,Vector2(-30,35))
 			if n.get("duration_s",0)==0:
 				break
@@ -597,7 +643,8 @@ func draw_scene() -> void:
 				overlay.draw_arc(p,7 if big else 3,0,TAU,18,AMBER if big else DIM,1.5,true)
 				if big:
 					caption(p+Vector2(10,16),id,AMBER,13,false,overlay)
-		var branch_name: String = {"draft":"执行预览","ideal":"理想轨道"}.get(review.branch,"原轨迹")
+		var branch_name: String = {"draft":"执行预览","ideal":"理想轨道"}.get(review.branch,
+			"已确认路线" if review.draft.is_empty() and not review.nodes.is_empty() else "原轨迹")
 		caption(Vector2(size.x*.5,86),"T+%.3f s    Δt %+.2f s   ·   %s   %s"%[review.time(),review.time()-model.feed.clock,branch_name,"前" if review.side=="left" else "后"],AMBER,15,true,overlay)
 		if model.plot.valid and not is_finite(review.hover) and not review.shows_live_time(model.feed):
 			caption(Vector2(size.x*.5,107),"预览仅标记位置  ·  点「返回当前」查看船模",DIM,13,true,overlay)
@@ -612,6 +659,12 @@ func objects_at(p: Vector2, disk := true) -> Array:
 		for id in preview_hits:
 			if p.distance_to(preview_hits[id])<=9.:
 				found.append(id)
+	if pick_cells.is_empty():
+		for key in hits:
+			var cell:=Vector2i(hits[key]/30.)
+			if not pick_cells.has(cell):
+				pick_cells[cell]=[]
+			pick_cells[cell].append(key)
 	var bucket := Vector2i(p/30.)
 	var nearby := {}
 	for x in range(bucket.x-1,bucket.x+2):
@@ -682,6 +735,7 @@ func cancel_pointer() -> void:
 		sky.roll.clear()
 		sky.queue_redraw()
 	grabbed = ""
+	overlay.queue_redraw()
 	release_hover()
 
 
@@ -710,6 +764,27 @@ func sky_modifier(held: bool, shift := false) -> void:
 func _gui_input(e: InputEvent) -> void:
 	if e is InputEventMouse:
 		preview_cursor = e.position
+	if grabbed=="fleet":
+		if e is InputEventMouseMotion:
+			overlay.queue_redraw()
+		elif e is InputEventMouseButton and not e.pressed and e.button_index==MOUSE_BUTTON_LEFT:
+			grabbed=""
+			var box:=Rect2(origin,e.position-origin).abs()
+			if origin.distance_to(e.position)<=5.:
+				var candidates:=objects_at(e.position).filter(func(id):return model.ships.has(id))
+				if not candidates.is_empty():
+					candidates.sort_custom(func(a,b):return hits.get(a,Vector2.INF).distance_squared_to(e.position)<hits.get(b,Vector2.INF).distance_squared_to(e.position))
+					fleet_picked.emit([candidates.front()],true)
+			else:
+				var ids:Array=[]
+				for id in hits:
+					if model.ships.has(id) and box.has_point(hits[id]):
+						ids.append(id)
+				fleet_picked.emit(ids,false)
+			overlay.queue_redraw()
+		elif e is InputEventMouseButton and e.pressed:
+			cancel_pointer()
+		return
 	if grabbed=="roll":
 		if e is InputEventMouseButton:
 			if e.pressed and e.button_index==MOUSE_BUTTON_RIGHT:
@@ -739,6 +814,9 @@ func _gui_input(e: InputEvent) -> void:
 			moved = false
 			button_down = e.button_index
 			double_press = e.double_click
+			if button_down==MOUSE_BUTTON_LEFT and e.ctrl_pressed and not model.port_view and not sky.visible:
+				grabbed="fleet"
+				return
 			grabbed = "rotate" if button_down==MOUSE_BUTTON_LEFT else "pan"
 			if button_down==MOUSE_BUTTON_LEFT and (not model.port_view or sky.visible):
 				if sky.visible and e.alt_pressed:

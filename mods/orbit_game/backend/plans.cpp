@@ -1,4 +1,7 @@
 #include "plans.hpp"
+#include "formation_transfer.hpp"
+#include "trajectory_sampling.hpp"
+#include "burn_interval.hpp"
 #include "propulsion.hpp"
 #include "mission.hpp"
 #include "relative.hpp"
@@ -191,7 +194,7 @@ struct Trial {
     std::vector<std::size_t> context;
     std::set<double> other_stops;
 
-    Trial(const Host& h, const Craft& c) : host(h), craft(c), session_revision(h.revision()) {
+    Trial(const Host& h, const Craft& c) : host(h), craft(c), session_revision(h.revision()), passive(h.passive()) {
         verify(host,c.body);
         capture(h);
     }
@@ -296,7 +299,7 @@ std::set<double> grid(double now, double end, std::size_t count) {
 }
 
 // A cruise request and the preview fork share these mandatory coast stops.
-// The additional marks are for propagation only, not trajectory download.
+// Additional drawing samples must never change these propagation marks.
 double next_coast_stop(double now,double end,double epoch) {
     constexpr double stride=14.*86400.;
     const double stop=epoch+(std::floor((now-epoch)/stride)+1.)*stride;
@@ -347,6 +350,12 @@ struct Pending {
     std::optional<Batch> batch{};
 };
 
+struct Formation {
+    FormationReview review;
+    std::vector<std::shared_ptr<Ledger>> candidates;
+    Clock::time_point deadline;
+};
+
 // A background search operates exclusively on a fork. Only the session
 // thread may turn a finished, selected review into a live confirmation.
 struct SearchJob {
@@ -356,6 +365,8 @@ struct SearchJob {
     std::uint64_t revision{};
     double epoch{};
     std::atomic<bool> stop{false};
+    const std::atomic<bool>* parent_stop=nullptr;
+    std::unique_ptr<Formation> formation;
     std::atomic<std::size_t> examined{},attempted{},workers{1};
     std::mutex mutex;
     SearchStatus status;
@@ -523,18 +534,11 @@ std::vector<Node> powered(const Craft& craft, double initial_mass, const std::ve
         double start=std::max(boundary,kick.at_s-center*duration);
         if (start+duration>end) start=end-duration;
         require(start>=previous,"Finite burns overlap or exceed the allowed interval");
-        double stop=std::min(end,start+duration);
-        // Round the interval outward before computing thrust to avoid an
-        // above-rating request at large absolute epochs.
-        if (stop-start<duration) {
-            if (stop<end) stop=std::nextafter(stop,end);
-            else if (start>previous) start=std::nextafter(start,previous);
-        }
-        require(stop>start && start+(stop-start)<=end,"Unrepresentable finite burn");
-        const auto thrust=scale(unit(kick.vector),loss*ve/(stop-start));
+        const auto interval=orbit_planner::burn_interval(start,duration,previous,end);
+        const auto thrust=scale(unit(kick.vector),loss*ve/interval.duration);
         require(norm(thrust)<=craft.max_thrust_n,"Insufficient thrust for this interval");
-        burns.push_back({kick.id,start,stop-start,thrust});
-        previous=start+(stop-start);
+        burns.push_back({kick.id,interval.start,interval.duration,thrust});
+        previous=interval.start+interval.duration;
         available-=loss;
     }
     return burns;
@@ -620,69 +624,6 @@ void validate_ship(const Craft& c, const Trial& trial, double boundary) {
 
 } // namespace
 
-struct Forecast::Impl {
-    Craft craft;
-    Trial trial;
-    double end, slice;
-    std::size_t intervals, index=0;
-    Host world;
-    Impl(const Host& h,const Craft& c,double seconds,std::size_t n)
-        : craft(c),trial(h,craft),end(trial.now()+seconds),slice(h.passive()?120.:.25),
-          intervals(n),world(trial.branch(end)) {
-        require(n>0 && trial.now()+seconds/n>trial.now(),"Unrepresentable forecast sampling interval");
-    }
-};
-
-Forecast::Forecast(const Host& host,const Craft& c,double seconds,std::size_t intervals)
-    :impl_(std::make_unique<Impl>(host,c,seconds,intervals)) {}
-Forecast::~Forecast()=default;
-bool Forecast::done() const { return impl_->index>impl_->intervals; }
-double Forecast::progress() const {
-    const auto& p=*impl_;
-    return (p.world.time_s()-p.trial.now())/(p.end-p.trial.now());
-}
-
-std::vector<Sample> Forecast::next() {
-    auto& p=*impl_;
-    const auto& trial=p.trial;
-    require(trial.now()==trial.host.time_s() && trial.session_revision==trial.host.revision(),
-            "Stale forecast");
-    verify(trial.host,p.craft.body);
-    const auto deadline=Clock::now()+std::chrono::milliseconds(180);
-    // Keep JSON pages well below one frame. A page can also carry progress
-    // alone when even one sample spans many physical integration windows.
-    const auto rows=std::max<std::size_t>(1,20000/(trial.context.size()+3));
-    std::vector<Sample> samples;
-    while (!done() && samples.size()<rows) {
-        const auto t=p.index==p.intervals ? p.end :
-            trial.now()+(p.end-trial.now())*(double(p.index)/p.intervals);
-        while (p.world.time_s()<t) {
-            const auto start=Clock::now();
-            const auto before=p.world.time_s();
-            const double next=std::min(t,before+p.slice);
-            require(next>before && p.world.advance_to(next).time_s==next,"Forecast outside coverage");
-            const double dt=std::chrono::duration<double>(Clock::now()-start).count();
-            p.slice=std::max(.05,(next-before)*std::clamp(.04/std::max(dt,1.e-6),.2,4.));
-            if (Clock::now()>=deadline && next<t) return samples;
-        }
-        const auto state=p.world.state();
-        samples.push_back(trial.read(state,state));
-        ++p.index;
-        if (Clock::now()>=deadline) break;
-    }
-    return samples;
-}
-
-std::vector<Sample> forecast(const Host& host, const Craft& c, double horizon_s, std::size_t intervals) {
-    Forecast cursor(host,c,horizon_s,intervals);
-    std::vector<Sample> result;
-    while (!cursor.done()) {
-        auto page=cursor.next();
-        result.insert(result.end(),std::make_move_iterator(page.begin()),std::make_move_iterator(page.end()));
-    }
-    return result;
-}
-
 struct Planner::Impl {
     Ledgers accepted;
     std::optional<Pending> pending;
@@ -709,7 +650,8 @@ struct Planner::Impl {
         if (reporting) {
             trial.started=reporting->start;
             trial.poll=[this]{
-                if (reporting->stop) throw std::runtime_error("Search stopped");
+                if (reporting->stop || (reporting->parent_stop && *reporting->parent_stop))
+                    throw std::runtime_error("Search stopped");
             };
         }
     }
@@ -748,7 +690,25 @@ struct Planner::Impl {
         const auto& craft = trial.craft;
         const auto boundary = goal.boundary, end = goal.end;
         require(end>=boundary,"The preview must include its effective boundary");
+        std::set<double> times{trial.now(),boundary,end};
+        Proposal out;
+        const auto collect=[&](const auto& nodes,std::vector<Node>& impulses) {
+            for (const auto& node:nodes) {
+                if (node.duration_s || node.at_s<=trial.now() || node.at_s>end) continue;
+                times.insert(node.at_s);
+                impulses.push_back(node);
+            }
+        };
+        collect(ledger.nodes,out.base_impulses);
         ledger.revise(craft,suffix,boundary,end);
+        collect(ledger.nodes,out.draft_impulses);
+        if (ideal) collect(ideal->nodes,out.ideal_impulses);
+        for (auto i:trial.context) {
+            const auto& id=trial.initial.ids[i];
+            const auto it=accepted.lower_bound({craft.body.world,id,0});
+            if (it!=accepted.end() && std::get<0>(it->first)==craft.body.world && std::get<1>(it->first)==id)
+                collect(it->second->nodes,out.reference_impulses[id]);
+        }
         // The candidate uses the same roster and input history as correction.
         const bool long_manual=goal.kind=="manual" && end-trial.now()>43200.;
         const bool torch=goal.route && goal.route->boost_end_s>0.;
@@ -757,7 +717,6 @@ struct Planner::Impl {
         if (!limit_display) baseline.emplace(coast_display ? std::move(*coast_display) : trial.branch(end,true));
         auto candidate = trial.branch(end);
         trial.schedule(candidate,boundary,ledger);
-        std::set<double> times{trial.now(),boundary,end};
         std::map<double,Vec3> approach;
         std::optional<Host> impulse;
         if (ideal) {
@@ -778,7 +737,6 @@ struct Planner::Impl {
         // A user node can be a few ulps from a displayed grid value.
         // Drop the optional drawing sample, never the physical boundary.
         add_grid(times,trial.now(),end,points);
-        Proposal out;
         out.kind=goal.kind;
         out.avoidance=trial.avoidance;
         out.plan_id=ledger.id;
@@ -788,30 +746,28 @@ struct Planner::Impl {
         out.nodes=std::move(suffix);
         out.limited_baseline=limit_display;
         ArcReview arc(trial,goal,out.nodes.empty()?end:out.nodes.front().at_s);
+        const bool long_path=goal.route || long_manual || goal.kind=="rendezvous";
+        const TrajectorySampling spacing(trial.bodies,trial.pilot);
+        // Leave space for every mandatory sample, baseline and JSON overhead.
+        // Optional points are read from an isolated branch between reviewed
+        // states. Neither the live flight nor the shooting replay sees them.
+        const auto capacity=20000/(trial.context.size()+5);
+        FlightSampleBudget extra(capacity>times.size() ? capacity-times.size() : 0,
+                                 goal.route ? arc.departure : trial.now());
+        if (goal.route) for (const auto& visit:goal.route->visits) extra.encounter(visit.time_s);
         State state;
-        for (const double t : times) {
-            if (goal.route || long_manual || goal.kind=="rendezvous") {
-                while (candidate.time_s()<t) {
-                    const auto stop=std::min(arc.sample_by,next_coast_stop(candidate.time_s(),t,trial.now()));
-                    if (stop==t) break;
-                    require(stop>candidate.time_s(),"Unrepresentable orbit sampling interval");
-                    ledger.cruise_stops.push_back(stop);
-                    arc.observe(trial.advance(candidate,stop));
-                }
-                ledger.cruise_stops.push_back(t);
-            }
-            state=trial.advance(candidate,t);
-            arc.observe(state);
+        const auto append=[&](const State& point) {
+            const double t=point.time_s;
             if (baseline && coast_display) {
                 // The display world has no fleet slots. Use the reviewed
                 // branch for the prescribed Rail bodies and any other tracks.
                 const auto coast=trial.advance(*baseline,t);
-                out.samples.push_back(trial.read(state,state));
+                out.samples.push_back(trial.read(point,point));
                 out.samples.back().baseline=coast.rows.at(slot(coast,craft.body.id));
             } else if (baseline) {
-                out.samples.push_back(trial.read(state,trial.advance(*baseline,t)));
+                out.samples.push_back(trial.read(point,trial.advance(*baseline,t)));
             } else {
-                out.samples.push_back(trial.read(state,state));
+                out.samples.push_back(trial.read(point,point));
                 out.samples.back().has_baseline=t<=(long_manual ? boundary : out.nodes.front().at_s) &&
                     (t<out.nodes.front().at_s || out.nodes.front().duration_s>0.);
             }
@@ -820,6 +776,38 @@ struct Planner::Impl {
                 out.samples.back().ideal=reference.rows.at(trial.pilot);
                 if (trial.primary!=trial.pilot) out.samples.back().ideal_primary=reference.rows.at(trial.primary);
             }
+        };
+        for (const double t : times) {
+            if (long_path) {
+                while (candidate.time_s()<t) {
+                    const auto stop=std::min(arc.sample_by,next_coast_stop(candidate.time_s(),t,trial.now()));
+                    require(stop>candidate.time_s(),"Unrepresentable orbit sampling interval");
+                    if (extra.available(candidate.time_s()) && candidate.passive() && !state.rows.empty()) {
+                        double next=spacing.next(state);
+                        if (next<stop-1.e-7) {
+                            auto detail=Host::fork_forecast(candidate.checkpoint(),ContactQuery{});
+                            while (extra.available(detail.time_s()) && next<stop-1.e-7) {
+                                const auto sample=trial.advance(detail,next);
+                                append(sample);
+                                extra.consume();
+                                next=spacing.next(sample);
+                            }
+                        }
+                    }
+                    if (stop==t) break;
+                    ledger.cruise_stops.push_back(stop);
+                    state=trial.advance(candidate,stop);
+                    arc.observe(state);
+                    if (extra.available(stop)) {
+                        append(state);
+                        extra.consume();
+                    }
+                }
+                ledger.cruise_stops.push_back(t);
+            }
+            state=trial.advance(candidate,t);
+            arc.observe(state);
+            append(state);
             require(std::abs(state.mass_kg.at(trial.pilot)-ledger.plan.mass_at(t))<=1.e-8,
                     "Propulsion ledger differs from the accepted physical state");
             if (goal.route) {
@@ -973,7 +961,10 @@ SearchStatus Planner::poll_search(const Host& host,const std::string& id,bool st
     auto& job=*impl_->job;
     job.validate(host,id);
     std::lock_guard<std::mutex> lock(job.mutex);
-    if (stop && !job.status.done) job.stop=true;
+    if (stop && (!job.status.done || job.formation)) {
+        job.stop=true;
+        if (job.formation) job.status.stopped=true;
+    }
     auto status=job.status;
     status.examined=job.examined;
     status.attempted=job.attempted;
@@ -985,6 +976,180 @@ SearchStatus Planner::poll_search(const Host& host,const std::string& id,bool st
         for (const auto& visit:p.encounters) status.choices.back().route.push_back(visit.id);
     }
     return status;
+}
+
+std::string Planner::start_formation(const Host& host,std::vector<Craft> ships,Journey route) {
+    invalidate();
+    require(!ships.empty() && host.passive() && host.contacts_enabled() &&
+            route.background.mode==Mode::Rail && !route.background.rail_sha256.empty() &&
+            host.fixed_mass(route.target),"Invalid formation transfer");
+    std::set<std::string> unique;
+    for (const auto& c:ships) {
+        verify(host,c.body);
+        require(!host.fixed_mass(c.body.id) && unique.insert(c.body.id).second,"Duplicate formation member");
+    }
+    auto job=std::make_unique<SearchJob>();
+    job->craft=ships.front();
+    job->epoch=host.time_s();
+    job->revision=host.revision();
+    job->status.members=ships.size();
+    job->workers=std::min(ships.size(),orbit_planner::search_workers(route.search.workers));
+    job->formation=std::make_unique<Formation>();
+    auto& formation=*job->formation;
+    formation.review.target=route.target;
+    formation.review.altitude_m=route.altitude_m;
+    formation.review.capture=route.capture;
+    formation.review.avoidance=route.avoidance;
+    formation.review.flights.resize(ships.size());
+    formation.candidates.resize(ships.size());
+    for (size_t i=0;i<ships.size();++i) formation.review.flights[i].body=ships[i].body;
+    job->worker=std::thread([job=job.get(),ships=std::move(ships),route=std::move(route),
+                             point=host.checkpoint(),accepted=impl_->accepted]() mutable {
+        auto& group=*job->formation;
+        auto& rows=group.review.flights;
+        std::string error;
+        try {
+            auto session=Host::fork_forecast(point);
+            const DepartureFleet initial(session);
+            // Parallelize across ships only. The independent searches use
+            // their own IAS15 and Jolt instances, never the live host.
+            route.search.workers=1;
+            route.search.results=1;
+            route.background.initial_time_s=job->epoch;
+            route.background.contacts=true;
+            if (route.avoidance==Avoidance::All) route.avoidance=Avoidance::Surfaces;
+            std::atomic<size_t> next{};
+            const auto solve=[&]() {
+                for (;;) {
+                    const auto i=next.fetch_add(1);
+                    if (i>=ships.size() || job->stop) break;
+                    auto craft=ships[i];
+                    auto& row=rows[i];
+                    try {
+                        const auto old=accepted.find(key(craft.body));
+                        require(old==accepted.end() || !old->second->active(job->epoch),
+                                "Finish or cancel the previous trajectory");
+                        require(craft.primary!=route.target,"Already at target primary");
+                        const auto body=initial.initial(craft.body.id);
+                        auto mission=route;
+                        if (const auto it=route.departure_options.find(craft.primary);it!=route.departure_options.end())
+                            mission.assists=it->second;
+                        require(!mission.auto_via || !mission.assists.minimum || !mission.assists.bodies.empty(),
+                                "No intermediate bodies available");
+                        Host single(route.background,{body});
+                        craft.body=single.handle(body.id);
+                        Planner local;
+                        if (old!=accepted.end()) local.impl_->accepted.emplace(key(craft.body),old->second);
+                        SearchJob search;
+                        search.parent_stop=&job->stop;
+                        search.epoch=job->epoch;
+                        search.horizon=route.coverage_s;
+                        local.impl_->reporting=&search;
+                        try { local.journey(single,craft,mission); }
+                        catch (const std::exception& e) {
+                            if (search.results.empty() || std::string(e.what())!="Preview time budget exceeded") throw;
+                        }
+                        require(!search.results.empty(),"No Lambert branches");
+                        const auto& choice=search.results.front();
+                        const auto& plan=choice.proposal;
+                        row.departure_s=plan.nodes.at(0).at_s;
+                        row.arrival_s=plan.end_s;
+                        row.delta_v_m_s=plan.delta_v_m_s;
+                        row.fuel_kg=plan.fuel_kg;
+                        row.remaining_kg=plan.remaining_kg;
+                        row.altitude_m=plan.altitude_m;
+                        row.nodes=plan.nodes;
+                        for (const auto& visit:plan.encounters) row.via.push_back(visit.id);
+                        group.candidates[i]=choice.ledger;
+                    } catch (const std::exception& e) { row.error=e.what(); }
+                    std::lock_guard<std::mutex> lock(job->mutex);
+                    ++job->status.completed;
+                    if (group.candidates[i]) ++job->status.reviewed;
+                }
+            };
+            std::vector<std::future<void>> workers;
+            for (size_t i=1;i<job->workers;++i) workers.emplace_back(std::async(std::launch::async,solve));
+            solve();
+            for (auto& worker:workers) worker.get();
+            if (group.review.avoidance==Avoidance::All && !job->stop) {
+                {
+                    std::lock_guard<std::mutex> lock(job->mutex);
+                    job->status.checking_contacts=true;
+                }
+                // A ship that fails review coasts on its prior plan. Replay
+                // until the remaining set is contact-free as one batch.
+                std::set<double> stops;
+                for (const auto& item:accepted)
+                    stops.insert(item.second->cruise_stops.begin(),item.second->cruise_stops.end());
+                while (!job->stop) {
+                    FormationReplay replay;
+                    for (size_t i=0;i<rows.size();++i) if (const auto& ledger=group.candidates[i]) {
+                        replay.add(i,rows[i],ledger->plan.suffix(),ledger->cruise_stops);
+                    }
+                    const auto rejected=replay.conflicts(point,channel,stops,route.background.window_s,job->stop);
+                    if (rejected.empty()) break;
+                    for (auto i:rejected) {
+                        rows[i].error="Jolt detected contact";
+                        group.candidates[i].reset();
+                    }
+                }
+            }
+        } catch (const std::exception& e) { error=e.what(); }
+          catch (...) { error="Search failed"; }
+        std::lock_guard<std::mutex> lock(job->mutex);
+        job->status.done=true;
+        job->status.stopped=job->stop;
+        job->status.checking_contacts=false;
+        if (!job->stop) job->status.error=error;
+        job->status.reviewed=std::count_if(group.candidates.begin(),group.candidates.end(),
+                                           [](const auto& item){return bool(item);});
+        job->status.elapsed_s=std::chrono::duration<double>(Clock::now()-job->start).count();
+    });
+    impl_->job=std::move(job);
+    return impl_->job->id;
+}
+
+const FormationReview& Planner::formation_review(const Host& host,const std::string& id,bool issue) {
+    require(impl_->job && impl_->job->formation,"Missing formation search");
+    auto& job=*impl_->job;
+    job.validate(host,id);
+    std::lock_guard<std::mutex> lock(job.mutex);
+    require(job.status.done && !job.status.stopped && job.status.error.empty() && host.contacts_enabled() && host.passive(),
+            "Formation not ready");
+    auto& group=*job.formation;
+    const auto now=Clock::now();
+    if (!group.review.token.empty()) require(now<group.deadline,"Review expired");
+    else if (issue && job.status.reviewed) {
+        require(now<=job.start+std::chrono::duration<double>(job.status.elapsed_s+120.),"Review expired");
+        group.deadline=now+std::chrono::seconds(120);
+        group.review.token=random_id();
+    }
+    return group.review;
+}
+
+void Planner::confirm_formation(Host& host,const std::string& id,const std::string& token,
+                                bool confirmed,const std::vector<std::string>& selected) {
+    require(confirmed && !selected.empty() && !token.empty(),"Explicit confirmation required");
+    const auto& review=formation_review(host,id,false);
+    auto& group=*impl_->job->formation;
+    require(review.token==token && Clock::now()<group.deadline,"Stale formation preview");
+    auto replacement=impl_->accepted;
+    std::vector<Input> inputs;
+    std::size_t count=0;
+    for (size_t i=0;i<review.flights.size();++i) {
+        const auto& body=review.flights[i].body;
+        verify(host,body);
+        if (const auto& ledger=group.candidates[i]) {
+            require(count<selected.size() && selected[count++]==body.id,"Wrong formation selection");
+            const auto suffix=ledger->plan.suffix();
+            inputs.insert(inputs.end(),suffix.begin(),suffix.end());
+            replacement[key(body)]=ledger;
+        }
+    }
+    require(count==selected.size() && !inputs.empty(),"Wrong formation selection");
+    host.schedule_many(channel,std::move(inputs));
+    impl_->accepted.swap(replacement);
+    invalidate();
 }
 
 std::string Planner::review_cell(const Host& host,const std::string& id,std::size_t index) {
@@ -1078,7 +1243,7 @@ Proposal Planner::fleet(Host& h, const Craft& pilot, const std::vector<Craft>& s
     const auto selected=batch.ledgers.find(key(pilot.body));
     require(selected!=batch.ledgers.end(),"Pilot missing from fleet");
     const auto ledger=selected->second;
-    auto baseline=trial.branch(stop);
+    auto baseline=trial.branch(stop,true);
     auto candidate=trial.branch(stop);
     candidate.schedule_many(channel,batch.inputs);
     Proposal out;
@@ -1144,7 +1309,7 @@ Proposal Planner::fit(Host& h, const Craft& c, std::vector<Node> ideal, double b
     // mass-weighted centroid and require the same endpoint verification.
     if (ideal.size()>=2) {
         const auto endpoint=[&](const Ledger& proposal) {
-            auto fork=trial.branch(end);
+            auto fork=trial.branch(end,true);
             trial.schedule(fork,boundary,proposal);
             return trial.advance(fork,end).rows.at(trial.pilot);
         };
@@ -1197,7 +1362,7 @@ Proposal Planner::transfer(Host& h, const Craft& c, double altitude, double depa
     require(trial.primary!=trial.pilot && mu>0 && planet.radius_m>0 && std::isfinite(altitude) &&
             altitude>trial.bodies.at(trial.pilot).radius_m,"Invalid transfer orbit");
     const double goal=planet.radius_m+altitude;
-    auto coast=trial.branch(departure);
+    auto coast=trial.branch(departure,true);
     coast.replace_channel_at(coast.handle(c.body.id),channel,departure,{});
     const auto before=trial.advance(coast,departure);
     const Relative initial(before.rows[trial.pilot],before.rows[trial.primary]);
@@ -1205,7 +1370,7 @@ Proposal Planner::transfer(Host& h, const Craft& c, double altitude, double depa
     require(r0>planet.radius_m && std::abs(goal-r0)>1.,"Start and destination must be distinct orbits");
     const double axis=(r0+goal)/2.;
     const double end=departure+std::acos(-1.)*std::sqrt(axis*axis*axis/mu);
-    auto outbound=trial.branch(end);
+    auto outbound=trial.branch(end,true);
     const double speed=std::sqrt(mu*(2./r0-1./axis));
     const auto injection=sub(scale(initial.tangent(),speed),initial.velocity);
     std::vector<Node> nodes{{"",departure,0.,injection}};
@@ -1281,6 +1446,7 @@ Proposal Planner::journey(Host& h,const Craft& c,const Journey& path) {
     request.search=path.search;
     request.assists=path.assists;
     request.replay=[&](double epoch,const orbit_planner::Solution& route,const orbit_planner::Checkpoint& poll){
+        if (epoch==trial.now() && route.commands.empty()) return initial;
         Trial local=trial;
         local.poll=poll;
         auto branch=local.branch(epoch,true);
@@ -1808,6 +1974,19 @@ Status Planner::status(const Host& h, const Craft& c) const {
         result.remaining_kg=mass-old.dry;
         result.consumed_kg=old.plan.initial_mass_kg()-mass;
         result.active=old.active(state.time_s);
+    }
+    return result;
+}
+
+std::map<std::string,std::vector<Node>> Planner::watched_nodes(const Craft& craft,double now,double end) const {
+    const std::set<std::string> watched(craft.watched.begin(),craft.watched.end());
+    std::map<std::string,std::vector<Node>> result;
+    for (const auto& [owner,ledger]:impl_->accepted) {
+        const auto& id=std::get<1>(owner);
+        if (std::get<0>(owner)!=craft.body.world || id==craft.body.id ||
+            (!craft.watch_all && !watched.count(id))) continue;
+        for (const auto& node:ledger->nodes)
+            if (node.at_s<=end && node.at_s+node.duration_s>now) result[id].push_back(node);
     }
     return result;
 }
