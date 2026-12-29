@@ -10,13 +10,17 @@
 namespace orbit::detail {
 // A twice-differentiable curve stays within max|a| * h²/8 of its
 // chord. Each work item covers all participants at one accepted step.
-// Only a unanimous separation proof can bypass the full Jolt sweep.
-inline bool certified_clear(const RailData& rail,const std::vector<TrajectoryStep>& steps,
+// Without a mask require unanimous separation (long Rail windows). With a
+// mask retain BOTH endpoints of every unresolved pair. Failure in either mode
+// requires the original complete Jolt sweep. Mask construction is serial.
+inline bool screen_contacts(const RailData& rail,const std::vector<TrajectoryStep>& steps,
                             const std::vector<BodySpec>& bodies,const std::vector<bool>& included,
-                            RailWorkers* workers) {
+                            RailWorkers* workers,const std::vector<unsigned>& order,
+                            std::vector<unsigned char>* keep=nullptr) {
     using Vec=Vec3;
     const auto fixed=rail.bodies.size();
     const auto count=bodies.size()-fixed;
+    const auto particle=[&](size_t i)->size_t {return order.empty() ? i : order[i];};
     const auto finite_row=[](const double* row,size_t n){
         return std::all_of(row,row+n,[](double x){return std::isfinite(x);});
     };
@@ -58,7 +62,7 @@ inline bool certified_clear(const RailData& rail,const std::vector<TrajectorySte
             const double u=(step.end-step.begin)/step.dt;
             for (size_t i=0;i<count;++i) {
                 if (radii[fixed+i]==0.) continue;
-                const auto& d=step.rows[i];
+                const auto& d=step.rows[particle(i)];
                 Vec acc{},jump{};
                 double magnitude=1.;
                 for (int k=0;k<3;++k) {
@@ -82,9 +86,12 @@ inline bool certified_clear(const RailData& rail,const std::vector<TrajectorySte
             }
             for (double t=step.begin;t<step.end;) {
                 the_orbit_game_rail::Interval interval;
-                if (!rail.source->interval(t,interval)) return false;
-                const auto knot=rail.start+interval.left*rail.dt;
-                const auto end=std::min(step.end,knot+interval.h);
+                double end=step.end, knot=t;
+                if (fixed) {
+                    if (!rail.source->interval(t,interval)) return false;
+                    knot=rail.start+interval.left*rail.dt;
+                    end=std::min(end,knot+interval.h);
+                }
                 if (!(end>t)) return false;
                 const double factor=(end-t)*(end-t)/8.;
                 spans.clear();
@@ -103,8 +110,8 @@ inline bool certified_clear(const RailData& rail,const std::vector<TrajectorySte
                 for (size_t i=0;i<count;++i) {
                     if (radii[fixed+i]==0.) continue;
                     Row a{},b{};
-                    step.sample(i,t,a.data());
-                    step.sample(i,end,b.data());
+                    step.sample(particle(i),t,a.data());
+                    step.sample(particle(i),end,b.data());
                     if (!append(fixed+i,{a[0],a[1],a[2]},{b[0],b[1],b[2]},padding[i],acceleration[i])) return false;
                 }
                 // Evaluate each prescribed surface once per interval for the fleet.
@@ -131,12 +138,48 @@ inline bool certified_clear(const RailData& rail,const std::vector<TrajectorySte
                     }
                     if (!append(i,first,last,1.e-11*magnitude,length(curvature))) return false;
                 }
+                if (keep) {
+                    // Remove common drift when sorting convoys. The actual
+                    // pair check below still uses the original SI endpoints.
+                    if (spans.empty()) { t=end; continue; }
+                    const auto& ref=spans.front();
+                    Vec low=ref.first,high=ref.first;
+                    double margin=0.;
+                    for (const auto& s:spans) for (int k=0;k<3;++k) {
+                        margin=std::max(margin,1.e-12*(std::abs(s.first[k])+std::abs(s.last[k])+s.radius+factor*s.acceleration));
+                        if (s.slot<fixed) continue;
+                        low[k]=std::min(low[k],s.first[k]);
+                        high[k]=std::max(high[k],s.first[k]);
+                    }
+                    if (!std::isfinite(margin)) return false;
+                    // Sort along the largest fleet extent, even for a column
+                    // perpendicular to X. Rail surfaces must not pick the axis.
+                    int axis=0;
+                    for (int k=1;k<3;++k)
+                        if (high[k]-low[k]>high[axis]-low[axis]) axis=k;
+                    // The translation used by Geometry::pack can be large even
+                    // when both members of a given pair are near the origin.
+                    for (auto& s:spans) {
+                        s.radius+=margin;
+                        const double pad=s.radius+factor*s.acceleration;
+                        const auto bounds=[&](int k,double& lo,double& hi) {
+                            const double last=s.last[k]-(ref.last[k]-ref.first[k]);
+                            lo=std::min(s.first[k],last)-pad;
+                            hi=std::max(s.first[k],last)+pad;
+                            return std::isfinite(lo) && std::isfinite(hi);
+                        };
+                        if (!bounds(axis,s.low,s.high) || !bounds((axis+1)%3,s.low_y,s.high_y) ||
+                            !bounds((axis+2)%3,s.low_z,s.high_z)) return false;
+                    }
+                }
                 // Sweep expanded intervals. Rail surfaces share one kinematic
                 // owner and never collide with one another.
                 std::sort(spans.begin(),spans.end(),[](const Chord& a,const Chord& b){return a.low<b.low;});
+                size_t remaining=128*spans.size();
                 for (size_t i=0;i<spans.size();++i) {
                     const auto& a=spans[i];
                     for (size_t j=i+1;j<spans.size() && spans[j].low<=a.high;++j) {
+                        if (keep && !remaining--) return false; // dense cluster, bound the pre-pass
                         const auto& b=spans[j];
                         if (a.slot<fixed && b.slot<fixed) continue;
                         if (b.low_y>a.high_y || a.low_y>b.high_y || b.low_z>a.high_z || a.low_z>b.high_z) continue;
@@ -153,6 +196,10 @@ inline bool certified_clear(const RailData& rail,const std::vector<TrajectorySte
                         const double width=radius+factor*(a.acceleration+b.acceleration);
                         const double squared=dot(p,p);
                         if (squared>width*width) continue;
+                        if (keep) {
+                            (*keep)[a.slot]=(*keep)[b.slot]=1;
+                            continue;
+                        }
                         if (a.slot<fixed || b.slot<fixed) return false;
                         // Nearby co-orbiting ships share the same polynomial time
                         // basis. Bound their relative curvature before falling back.
@@ -203,7 +250,7 @@ inline bool certified_clear(const RailData& rail,const std::vector<TrajectorySte
         }
         return true;
     };
-    if (!workers || steps.size()<2) return evaluate(0,1);
+    if (keep || !workers || steps.size()<2) return evaluate(0,1);
     std::atomic<bool> clear{true};
     workers->run([&](unsigned rank) noexcept {
         try {

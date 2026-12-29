@@ -1,8 +1,10 @@
 {
   "schema": "orbit.standalone.v1",
-  "engine": "1.0.3.0",
+  "engine": "1.0.4.0",
   "controller_abi": 1,
   "application_api": 393217,
   "components": ["engine","host","sdk","science"],
-  "protocol": "orbit.sandbox.v1"
+  "protocol": "orbit.sandbox.v1",
+  "kinematic_formats": ["the_orbit_game.kinematics.v1","the_orbit_game.kinematics.v2"],
+  "event_batches": 1
 }

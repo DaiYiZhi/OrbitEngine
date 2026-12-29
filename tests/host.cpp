@@ -81,7 +81,16 @@ void combinations(const std::filesystem::path& root) {
             const auto result=host.command(name,"status",h);
             CHECK(result[0]==1 && result[1]==(name=="attitude"?10.:1.) && result[2]==10.);
         }
+        auto stale=h;
+        ++stale.generation;
+        const auto batch=host.observe({{"sunlight",h},{"attitude",stale},{"propulsion",h},{"attitude",h}});
+        CHECK(batch.state.rows==s.rows && batch.state.revision==s.revision && batch.readings.size()==4);
+        CHECK(!batch.readings[1] && host.revision()==s.revision);
+        CHECK(bool(batch.readings[0])==bool(mask&4) && bool(batch.readings[2])==bool(mask&2)
+              && bool(batch.readings[3])==bool(mask&1));
         if (mask!=7) continue;
+        CHECK(*batch.readings[0]==host.command("sunlight","status",h));
+        CHECK(*batch.readings[3]==host.command("attitude","status",h));
         auto point=host.checkpoint();
         auto exact=Host::fork(point);
         rejects([&]{exact.command("sunlight","disable",h);});

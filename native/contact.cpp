@@ -154,39 +154,6 @@ Vec3 center_at(const BodySpec& body, double mass, Tensor* inertia) {
     return combine(*stage, mass, inertia);
 }
 
-namespace {
-struct Kinematic {
-    Quaternion q, tangent{};
-    double epoch, speed;
-
-    explicit Kinematic(const BodySpec& b) : q(b.orientation_xyzw), epoch(b.epoch_s) {
-        const double norm = std::hypot(std::hypot(q[0], q[1]), std::hypot(q[2], q[3]));
-        const auto& omega = b.angular_velocity_rad_s;
-        speed = std::hypot(omega[0], omega[1], omega[2]);
-        if (!finite(q) || !std::isfinite(epoch) || std::abs(norm - 1.) > 1e-10 ||
-            !std::isfinite(speed))
-            throw std::invalid_argument("Invalid orientation or body angular velocity");
-        for (auto& x : q) x /= norm;
-        if (speed == 0) return;
-        // Body-axis rate. q(t) = q0 * exp(omega * dt / 2).
-        const double i = omega[0]/speed, j = omega[1]/speed, k = omega[2]/speed;
-        const auto [x, y, z, w] = q;
-        tangent = {w*i+y*k-z*j, w*j+z*i-x*k, w*k+x*j-y*i, -x*i-y*j-z*k};
-    }
-
-    Quaternion at(double t) const {
-        if (speed == 0) return q;
-        const double half = .5 * speed * (t - epoch);
-        if (!std::isfinite(half)) throw std::invalid_argument("Rotation angle overflow");
-        const double c = std::cos(half), s = std::sin(half);
-        Quaternion value;
-        for (int j = 0; j < 4; ++j) value[j] = c*q[j] + s*tangent[j];
-        return value;
-    }
-};
-
-} // namespace
-
 struct JoltContacts::Pipe {
     std::array<unsigned char, 65536> buffer;
     std::size_t head = 0, tail = 0;
@@ -342,16 +309,24 @@ JoltContacts::~JoltContacts() = default;
 JoltContacts::JoltContacts(JoltContacts&&) noexcept = default;
 JoltContacts& JoltContacts::operator=(JoltContacts&&) noexcept = default;
 
-struct Geometry::Data {
+SweepSet SweepSet::select(const std::vector<unsigned char>& keep) const {
+    SweepSet out;
+    for (std::size_t k=0;k<slots.size();++k) {
+        if (!keep.at(slots[k]) && k!=anchor) continue;
+        if (k==anchor) out.anchor=out.slots.size();
+        out.slots.push_back(slots[k]);
+        out.offset.push_back(offset[k]);
+        out.owners.push_back(owners[k]);
+        out.radii.push_back(radii[k]);
+    }
+    return out;
+}
+
+struct Geometry::Data : SweepSet {
     std::vector<BodySpec> bodies;
-    std::vector<Kinematic> rotations;
-    std::vector<std::size_t> slots;
-    std::vector<bool> offset;
+    std::vector<UniformRotation> rotations;
     std::vector<bool> included;
-    std::vector<double> radii;
-    std::vector<std::uint32_t> owners;
     std::size_t fixed;
-    std::optional<std::size_t> anchor;
     double angular_rate = 0.;
 
     Data(const std::vector<BodySpec>& source, std::size_t rails,const ContactQuery* query) : bodies(source),fixed(rails) {
@@ -388,7 +363,7 @@ struct Geometry::Data {
                 throw std::invalid_argument("Too many shapes for a Jolt sweep");
             const bool has_arm=has_offset(body);
             if (has_arm) {
-                if (!anchor) anchor = i;
+                if (!anchor) anchor = slots.size(); // index in the packed sweep, not the catalog
                 if (!body.inertia_kg_m2) angular_rate = std::max(angular_rate, rotations[i].speed);
             }
             slots.push_back(i);
@@ -402,23 +377,23 @@ struct Geometry::Data {
             throw std::invalid_argument("Unknown contact query body");
     }
 
-    void pack(std::size_t count, const double* times, const Row* states,
+    void pack(const SweepSet& selected, std::size_t count, const double* times, const Row* states,
               const double* masses, std::vector<Row>& paths, const RotationWindow* rotation) const {
-        const auto n = slots.size();
+        const auto n = selected.slots.size();
         paths.resize(count * n);
         for (std::size_t t = 0; t <= count; ++t) {
-            const auto base = t * bodies.size();
+            const auto base = t * n;
             for (std::size_t k = 0; k < n; ++k) {
-                const auto i = slots[k];
+                const auto i = selected.slots[k];
                 const auto& b = bodies[i];
-                const double m = masses[base+i];
-                const Row& row = states[base+i];
+                const double m = masses[base+k];
+                const Row& row = states[base+k];
                 Vec3 p{row[0], row[1], row[2]};
                 // Remove the shared translation before adding the local lever
                 // arm so short offsets survive large absolute coordinates.
-                if (anchor)
-                    for (int j = 0; j < 3; ++j) p[j] -= states[base+*anchor][j];
-                if (offset[k]) {
+                if (selected.anchor)
+                    for (int j = 0; j < 3; ++j) p[j] -= states[base+*selected.anchor][j];
+                if (selected.offset[k]) {
                     Vec3 arm = center_at(b, m);
                     for (int j = 0; j < 3; ++j) arm[j] = b.shape_center_m[j] - arm[j];
                     if (b.inertia_kg_m2 && !rotation)
@@ -439,6 +414,8 @@ struct Geometry::Data {
 
 Geometry::Geometry(const std::vector<BodySpec>& bodies, std::size_t rail_count,const ContactQuery* query) :
     data_(std::make_shared<Data>(bodies, rail_count,query)) {}
+
+const SweepSet& Geometry::shapes() const { return *data_; }
 
 const std::vector<bool>& Geometry::included() const { return data_->included; }
 
@@ -476,14 +453,22 @@ void Geometry::properties(State& s, const Rotation* rotation) const {
     if (rotation) rotation->properties(s);
 }
 
+double Geometry::contact_limit(double start,double end,const RotationWindow& rotation) const {
+    const auto rate=std::max(data_->angular_rate,rotation.contact_rate());
+    if (rate==0.) return end;
+    // Keep the same 0.1 degree bound even on a long coast. The spare chord
+    // absorbs the rounding of start+dt at a large absolute epoch.
+    return std::min(end,start+999999.*chord_angle/rate);
+}
+
 void Geometry::add_edges(double start, double end, std::vector<double>& times,
                          const RotationWindow* rotation) const {
     const double duration = end - start;
     if (!std::isfinite(duration) || duration < 0)
         throw std::invalid_argument("Invalid sweep interval");
     if (rotation) rotation->add_edges(start,end,times);
-    constexpr double angle = 0.0017453292519943296; // 0.1 degrees per linear chord
-    const double count = std::ceil(duration * data_->angular_rate / angle);
+    const auto rate=rotation ? std::max(data_->angular_rate,rotation->contact_rate()) : data_->angular_rate;
+    const double count = std::ceil(duration * rate / chord_angle);
     if (count > 1'000'000) throw std::length_error("Use a shorter rotation window");
     double prev = start;
     for (std::size_t i = 1; i < static_cast<std::size_t>(count); ++i) {
@@ -495,18 +480,18 @@ void Geometry::add_edges(double start, double end, std::vector<double>& times,
     }
 }
 
-std::vector<Event> Geometry::sweep(JoltContacts& jolt, const std::vector<double>& times,
+std::vector<Event> Geometry::sweep(JoltContacts& jolt, const SweepSet& selected, const std::vector<double>& times,
                                    const std::vector<Row>& states, const std::vector<double>& masses,
                                    Touching& touching, const RotationWindow* rotation) const {
     const auto& g = *data_;
-    const auto n = g.slots.size();
-    const auto stride = g.bodies.size();
+    const auto n = selected.slots.size();
+    const auto stride = n;
     if (times.size() < 2 || stride > std::numeric_limits<std::size_t>::max() / times.size() ||
         states.size() != stride * times.size() || masses.size() != states.size() ||
         !std::is_sorted(times.begin(), times.end()) ||
         !std::all_of(times.begin(), times.end(), [](double x) { return std::isfinite(x); }))
         throw std::invalid_argument("Invalid Jolt trajectory grid");
-    if (n < 2 || std::none_of(g.owners.begin(),g.owners.end(),[](auto owner){return owner!=0;})) {
+    if (n < 2 || std::none_of(selected.owners.begin(),selected.owners.end(),[](auto owner){return owner!=0;})) {
         touching.clear();
         return {};
     }
@@ -521,7 +506,7 @@ std::vector<Event> Geometry::sweep(JoltContacts& jolt, const std::vector<double>
     for (std::size_t first = 0; first < times.size()-1; first += limit) {
         const auto count = std::min(limit, times.size()-1-first);
         const auto* grid = times.data()+first;
-        g.pack(count, grid, states.data()+stride*first, masses.data()+stride*first, paths, rotation);
+        g.pack(selected, count, grid, states.data()+stride*first, masses.data()+stride*first, paths, rotation);
         intervals.resize(2*count);
         echoed.resize(2*count);
         for (std::size_t i = 0; i < count; ++i) {
@@ -533,8 +518,8 @@ std::vector<Event> Geometry::sweep(JoltContacts& jolt, const std::vector<double>
                                             static_cast<std::uint32_t>(count)};
             pipe.write(header, sizeof(header));
             pipe.write(intervals.data(), intervals.size() * sizeof(double));
-            pipe.write(g.owners.data(), n * sizeof(std::uint32_t));
-            pipe.write(g.radii.data(), n * sizeof(double));
+            pipe.write(selected.owners.data(), n * sizeof(std::uint32_t));
+            pipe.write(selected.radii.data(), n * sizeof(double));
             pipe.write(paths.data(), paths.size() * sizeof(Row));
             pipe.read(echoed.data(), echoed.size() * sizeof(double));
             if (std::memcmp(echoed.data(), intervals.data(), intervals.size() * sizeof(double)))
@@ -570,20 +555,20 @@ std::vector<Event> Geometry::sweep(JoltContacts& jolt, const std::vector<double>
                     break;
                 }
                 const auto frame = flags >> 1;
-                if (!(a < b && b < n && g.owners[a] != g.owners[b] &&
+                if (!(a < b && b < n && selected.owners[a] != selected.owners[b] &&
                       fraction >= 0 && fraction <= 1 && current <= frame && frame < count))
                     throw std::runtime_error("Invalid Jolt contact record");
                 advance(frame);
                 if (!seen.emplace((std::uint64_t(a) << 32) | b).second)
                     throw std::runtime_error("Duplicate Jolt contact record");
                 ++records;
-                const auto& left = g.bodies[g.slots[a]].id;
-                const auto& right = g.bodies[g.slots[b]].id;
+                const auto& left = g.bodies[selected.slots[a]].id;
+                const auto& right = g.bodies[selected.slots[b]].id;
                 const std::pair<std::string, std::string> pair = std::minmax(left, right);
                 const double t = grid[frame] + fraction * (grid[frame+1] - grid[frame]);
                 if (!staged.count(pair))
                     events.push_back({0, t, "contact.begin", {left, right},
-                                      {g.slots[a]<g.fixed ? "surface" : "sphere", g.slots[b]<g.fixed ? "surface" : "sphere"}});
+                                      {selected.slots[a]<g.fixed ? "surface" : "sphere", selected.slots[b]<g.fixed ? "surface" : "sphere"}});
                 if ((flags & 1) || t == grid[frame+1]) following.insert(pair);
             }
         } catch (...) {

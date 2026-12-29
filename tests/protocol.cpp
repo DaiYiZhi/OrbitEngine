@@ -254,6 +254,56 @@ struct Client {
     }
 };
 
+void binary_stream(const char* program,const std::string& root) {
+    Server server(program,root);
+    Client c(server);
+    c.packet("{\"auth\":\""+server.key+R"(","kinematic_format":"the_orbit_game.kinematics.v2","event_batches":1})");
+    const auto intro=c.init(0);
+    check(intro.at("kinematic_format").string()=="the_orbit_game.kinematics.v2" &&
+          intro.at("event_batches").numeric()==1,"Missing negotiated features");
+    auto frame=[&](unsigned n,bool angular=true) {
+        const auto bytes=c.message(2);
+        check(bytes.substr(0,8)=="TOG_KIN2" && bytes.size()>=24,"Expected KIN2");
+        uint32_t fields[4];
+        std::memcpy(fields,bytes.data()+8,16);
+        const auto head=JsonParser(bytes.substr(24,fields[2])).parse();
+        check(fields[0]==c.topology && fields[1]==n && fields[3]==((24u+fields[2]+7u)&~7u) &&
+              head.at("frame_sequence").numeric()==++c.sequence && !head.object.count("mass_kg"),"Bad KIN2 header");
+        const unsigned flags=head.at("kin2_flags").numeric();
+        check(bool(flags&1)==angular,"Angular selection changed");
+        std::size_t width=n*6+((flags&2)?1:n);
+        if (angular) for (unsigned k=0;k<4;++k) width+=(k?3:4)*((flags&(4<<k))?1:n);
+        check(bytes.size()==fields[3]+8*width,"Bad KIN2 size");
+        std::vector<double> data(width);
+        if (width) std::memcpy(data.data(),bytes.data()+fields[3],width*8);
+        c.credit(c.sequence);
+        return data;
+    };
+    frame(0);
+    auto events=[&](unsigned count,const std::string& kind) {
+        const auto batch=c.json("flight.events");
+        check(batch.at("events").array.size()==count,"Wrong event batch size");
+        for (const auto& e:batch.at("events").array)
+            check(e.at("sequence").numeric()==++c.cursor && e.at("kind").string()==kind,"Batch out of order");
+    };
+    for (unsigned i=0;i<3;++i) {
+        const auto id=std::to_string(i);
+        c.ack(c.command("new"+id,"body.spawn",R"(,"body":{"id":"p)"+id+
+            R"(","position_m":[14959787070)"+id+R"(,0,0],"inertial_mass_kg":)"+std::to_string(i+4)+"}"));
+        events(1,"body.created"); c.init(i+1);
+        const auto rows=frame(i+1);
+        check(rows[6*i]==149597870700.+i && rows[6*(i+1)+i]==4.+i,"Lost binary state");
+        c.ack(c.command("force"+id,"mod.command",R"(,"body":{"id":"p)"+id+
+              R"(","generation":1},"mod_id":"sunlight","verb":"force","args":[1,0,0])"));
+        frame(i+1);
+    }
+    c.ack(c.command("compact","subscribe",R"(,"version":1,"angular":false,"topics":[])"));
+    frame(3,false);
+    c.ack(c.command("run","clock.step",R"(,"ticks":1)"));
+    events(3,"force.begin");
+    check(frame(3,false).at(3)>0.,"Input missing after event batch");
+}
+
 void private_world(const char* program) {
     Server server(program, "");
     {
@@ -372,6 +422,8 @@ void with_mod(const char* program, const std::string& root) {
     const auto result = c.ack(c.command("ok","mod.command",target+R"(,"verb":"status","args":[])"));
     check(result.at("result").array.size() == 3, "Expected sunlight status fields");
     c.state(1);
+    check(c.header.at("t").numeric()==0. && c.header.at("trajectory_break").kind=='f',
+          "Status caused a motion discontinuity");
     c.ack(c.command("push","mod.command",target+R"(,"verb":"force","args":[1,0,0])"));
     c.state(1);
     c.ack(c.command("tick","clock.step",",\"ticks\":1"));
@@ -524,6 +576,7 @@ int main(int argc, char** argv) {
 #else
         check(argc==3,"Unexpected application selector");
 #endif
+        binary_stream(argv[1],argv[2]);
         private_world(argv[1]);
         with_mod(argv[1],argv[2]);
         recover(argv[1],argv[2]);

@@ -239,6 +239,9 @@ struct Host::Impl {
         catch (...) { faulted=true; throw; }
     }
 
+    std::vector<double> invoke(const std::string& id,const std::string& verb,
+                               const Handle& h,const std::vector<double>& args,View& state);
+
     enum class WindowMode { Control, Coast, Revoke, Disable };
     Progress window(double target,WindowMode mode=WindowMode::Control,Instance* owner=nullptr,bool orbit_only=false) {
         const auto now=world.time_s();
@@ -370,14 +373,38 @@ void Host::disable(const std::string& id) {
 std::vector<double> Host::command(const std::string& id,const std::string& verb,
                                   const Handle& h,const std::vector<double>& args) {
     impl_->healthy();
-    auto& m=impl_->find(id);
-    const auto current=handle(h.id);
+    View view(impl_->world,impl_->ratings);
+    return impl_->invoke(id,verb,h,args,view);
+}
+
+Observation Host::observe(const std::vector<StatusTopic>& topics) {
+    impl_->healthy();
+    if (topics.empty()) return {state(),{}};
+    View view(impl_->world,impl_->ratings);
+    Observation result;
+    result.readings.reserve(topics.size());
+    for (const auto& topic:topics) {
+        try {
+            result.readings.emplace_back(impl_->invoke(topic.mod,"status",topic.handle,{},view));
+        } catch (const std::exception&) {
+            impl_->healthy(); // An irrecoverable restore error aborts the entire frame.
+            result.readings.emplace_back(std::nullopt);
+        }
+    }
+    result.state=std::move(view.state);
+    result.state.revision=revision();
+    return result;
+}
+
+std::vector<double> Host::Impl::invoke(const std::string& id,const std::string& verb,
+                                      const Handle& h,const std::vector<double>& args,View& state) {
+    auto& m=find(id);
+    const auto current=world.handle(h.id);
     require(h.world==current.world && h.generation==current.generation,"Stale or foreign handle");
     require(has(m.package.commands,id+"."+verb),"Unregistered mod command");
     require(args.size()<=256 && std::all_of(args.begin(),args.end(),[](double x){return std::isfinite(x);}),
             "Invalid command parameters");
-    View state(impl_->world,impl_->ratings);
-    const auto view=state.slice(m.package,m.clock.next,revision());
+    const auto view=state.slice(m.package,m.clock.next,revision);
     const OrbitModCommand request{verb.c_str(),h.id.c_str(),h.generation,args.data(),
                                   static_cast<uint32_t>(args.size()),&view.base};
     std::array<double,256> buf{};
@@ -391,20 +418,20 @@ std::vector<double> Host::command(const std::string& id,const std::string& verb,
         auto image=m.save();
         if (verb=="status") require(image==m.accepted,"Status changed mod state");
         const bool changed=verb!="status" && verb!="preview";
-        if (changed && m.clock.scheduled_until>time_s() && m.package.passive && m.package.passive(m.self())) {
+        if (changed && m.clock.scheduled_until>world.time_s() && m.package.passive && m.package.passive(m.self())) {
             // Closing the last active setpoint revokes its pending output
             // at the current time. Keep the pre-command image until accepted.
-            impl_->window(time_s(),Impl::WindowMode::Revoke,&m);
+            window(world.time_s(),Impl::WindowMode::Revoke,&m);
         } else {
             m.accepted.swap(image);
         }
         if (changed) {
-            m.clock.restart(time_s());
-            ++impl_->revision;
+            m.clock.restart(world.time_s());
+            ++revision;
         }
         return values;
     } catch (...) {
-        impl_->revert(m,m.accepted);
+        revert(m,m.accepted);
         throw;
     }
 }

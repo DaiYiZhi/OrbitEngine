@@ -132,13 +132,13 @@ constexpr auto source_text=R"kernel(
 #endif
 #pragma OPENCL FP_CONTRACT OFF
 __kernel void gravity(__global const double4* rows, __global double4* out,
-                      const uint count, const double g, const double eps2) {
+                      const uint sources, const double g, const double eps2) {
     const uint i=get_global_id(0);
     const double3 p=rows[i].xyz;
     double3 a=(double3)(0.0);
-    for (uint j=0;j<count;++j) {
+    for (uint j=0;j<sources;++j) {
+        if (j==i) continue;
         const double4 source=rows[j];
-        if (j==i || source.w==0.0) continue;
         const double3 d=source.xyz-p;
         const double r=sqrt(d.x*d.x+d.y*d.y+d.z*d.z+eps2);
         a+=d*(g/(r*r*r)*source.w);
@@ -152,7 +152,7 @@ class GPU final: public Gravity {
     Resource context_{api_.release_context}, queue_{api_.release_queue}, program_{api_.release_program};
     Resource kernel_{api_.release_kernel}, in_{api_.release_mem}, out_{api_.release_mem};
 public:
-    explicit GPU(size_t n):Gravity(n) {
+    GPU(size_t n,size_t active):Gravity(n,active) {
         const auto [platform,id]=api_.gpu();
         Int status=0;
         constexpr std::intptr_t context_platform=0x1084;
@@ -176,7 +176,7 @@ public:
         in_.require(status,"input buffer");
         out_.value=api_.buffer(context_.value,mem_write_only,size,nullptr,&status);
         out_.require(status,"output buffer");
-        const auto count=static_cast<UInt>(n);
+        const auto count=static_cast<UInt>(sources);
         if (api_.arg(kernel_.value,0,sizeof(Ptr),&in_.value) ||
             api_.arg(kernel_.value,1,sizeof(Ptr),&out_.value) ||
             api_.arg(kernel_.value,2,sizeof(count),&count))
@@ -203,7 +203,7 @@ std::string opencl_device() {
     return api.label(id,name)+" / "+api.label(id,driver);
 }
 
-std::unique_ptr<Gravity> create_opencl(std::size_t bodies) {
-    return std::make_unique<GPU>(bodies);
+std::unique_ptr<Gravity> create_opencl(std::size_t bodies,std::size_t sources) {
+    return std::make_unique<GPU>(bodies,sources);
 }
 } // namespace orbit::detail

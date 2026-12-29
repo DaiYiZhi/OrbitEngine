@@ -155,7 +155,40 @@ bool authenticated(std::string_view auth, std::string_view key) {
 
 struct Receipt { std::string hash, reply; };
 struct AppError { std::string message; };
-struct Topic { std::string mod; Handle handle; };
+constexpr char kin1[]="the_orbit_game.kinematics.v1";
+constexpr char kin2[]="the_orbit_game.kinematics.v2";
+
+// KIN2 has a fixed column order. A uniform column occupies one row. Compare
+// bytes so signed zeros round-trip too. No catalog data is cached across frames.
+template<class T>
+void column(std::string& bytes,unsigned& flags,unsigned bit,const std::vector<T>& rows) {
+    if (rows.empty()) return;
+    const bool uniform=rows.size()>1 && std::all_of(rows.begin()+1,rows.end(),[&](const auto& row) {
+        return !std::memcmp(&row,&rows.front(),sizeof(T));
+    });
+    if (uniform) flags|=bit;
+    bytes.append(reinterpret_cast<const char*>(rows.data()),sizeof(T)*(uniform ? 1 : rows.size()));
+}
+
+void binary_columns(const State& state,bool angular,const std::vector<std::size_t>& staged,
+                    std::string& header,std::string& bytes) {
+    static_assert(sizeof(Vec3)==24 && sizeof(Quaternion)==32 && sizeof(Tensor)==48);
+    unsigned flags=angular ? 1 : 0;
+    column(bytes,flags,2,state.mass_kg);
+    if (angular) {
+        column(bytes,flags,4,state.orientations_xyzw);
+        column(bytes,flags,8,state.centers_m);
+        column(bytes,flags,16,state.angular_velocity_rad_s);
+        column(bytes,flags,32,state.angular_momentum_kg_m2_s);
+        if (!staged.empty()) {
+            header+=",\"inertia_ids\":"+list(staged,[&](auto i) {
+                bytes.append(reinterpret_cast<const char*>(state.inertia_kg_m2.at(i).data()),sizeof(Tensor));
+                return quote(state.ids.at(i));
+            });
+        }
+    }
+    header+=",\"kin2_flags\":"+std::to_string(flags);
+}
 
 class Session {
     local::Socket& socket;
@@ -167,7 +200,8 @@ class Session {
     std::map<std::string,BodySpec> catalog;
     std::vector<std::size_t> staged_rotors;
     std::map<std::string,Receipt> receipts;
-    std::vector<Topic> topics;
+    std::vector<StatusTopic> topics;
+    const bool packed, batch_events;
     bool angular = true;
     std::uint32_t topology = 1;
     std::uint64_t frame = 0, event_cursor = 0, published_events = 0;
@@ -176,6 +210,8 @@ class Session {
     double time_scale=1., until_s=0., work_s=.05;
     std::uint64_t query_sequence=0;
     bool seek_reports=false, unpublished=false;
+    // A seek can publish several event batches before the next KIN1.
+    bool trajectory_break=false;
     Clock::time_point next_snapshot{};
     std::uint64_t control_sequence=0;
     Receipt last_control;
@@ -210,7 +246,9 @@ class Session {
                     std::to_string(max_topics) + ",\"angular\":true}" +
                     ",\"position_scale\":1,\"G\":6.67430e-11,"
                     "\"units\":{\"position\":\"m\",\"velocity\":\"m/s\",\"mass\":\"kg\",\"time\":\"s\"},"
-                    "\"kinematic_format\":\"the_orbit_game.kinematics.v1\",\"frame_credit\":1,\"seek_reports\":1,\"frame_wait\":1,"
+                    "\"kinematic_format\":"+quote(packed ? kin2 : kin1)+
+                    (batch_events ? ",\"event_batches\":1" : "")+
+                    ",\"frame_credit\":1,\"seek_reports\":1,\"frame_wait\":1,"
                     "\"contacts\":" + (config.spec.contacts ? "true" : "false") +
                     ",\"can_disable_mod\":" + (config.allow_disable && !app ? "true" : "false") +
                     ",\"bodies\":" + roster + "}");
@@ -247,48 +285,65 @@ class Session {
     }
 
     void events() {
+        std::string items;
+        unsigned count=0;
+        const auto flush=[&] {
+            if (count) socket.text("{\"type\":\"flight.events\""+identity+",\"events\":["+items+"]}");
+            items.clear();
+            count=0;
+        };
         for (const auto& e : host.events(event_cursor)) {
-            auto s = "{\"type\":\"flight.event\"" + identity + ",\"event\":{\"sequence\":" +
+            if (e.kind=="impulse") trajectory_break=true;
+            auto s = "{\"sequence\":" +
                      std::to_string(++published_events) + ",\"time_s\":" + num(e.time_s) + ",\"kind\":" + quote(e.kind) +
                      ",\"bodies\":" + list(e.bodies, quote) + ",\"shapes\":" + list(e.shapes, quote);
             if (e.kind == "contact.begin") s += ",\"source\":\"Jolt\"";
             if (!e.channel.source.empty() || !e.channel.name.empty())
                 s += ",\"channel\":{\"source\":" + quote(e.channel.source) +
                      ",\"name\":" + quote(e.channel.name) + "}";
-            socket.text(s+"}}");
+            s+='}';
+            if (batch_events) {
+                if (count==256 || items.size()+s.size()+1>65536) flush();
+                if (count++) items+=',';
+                items+=s;
+            } else socket.text("{\"type\":\"flight.event\""+identity+",\"event\":"+s+"}");
             event_cursor = e.sequence;
         }
+        flush();
         host.discard_events_through(event_cursor);
     }
 
-    std::string readings() {
+    std::string readings(const Observation& frame_data) {
+        std::size_t index=0;
         // A topic always invokes the advertised status verb, never a caller-
         // supplied action. The values belong to the enclosing committed frame.
-        return list(topics, [&](const Topic& t) {
+        return list(topics, [&](const StatusTopic& t) {
             const auto id = "{\"topic\":\"mod.status\",\"mod_id\":" + quote(t.mod) +
                             ",\"body\":{\"id\":" + quote(t.handle.id) + ",\"generation\":" +
                             std::to_string(t.handle.generation) + "}";
-            try {
-                const auto result = host.command(t.mod, "status", t.handle);
-                return id + ",\"ok\":true,\"result\":" + numbers(result) + "}";
-            } catch (const std::exception&) {
-                return id + ",\"ok\":false,\"error\":\"status_unavailable\"}";
-            }
+            const auto& result=frame_data.readings.at(index++);
+            if (!result) return id + ",\"ok\":false,\"error\":\"status_unavailable\"}";
+            return id + ",\"ok\":true,\"result\":" + numbers(*result) + "}";
         });
     }
 
     void publish(bool new_catalog) {
-        const auto state = host.state();
+        const auto observation=host.observe(topics);
+        const auto& state=observation.state;
         if (new_catalog) init(state);
         const auto vectors = [](const auto& v) { return numbers(v); };
-        auto header = "{\"type\":\"state\"" + stamp() + ",\"mass_kg\":" + numbers(state.mass_kg);
+        auto header = "{\"type\":\"state\"" + stamp();
+        std::string columns;
+        if (packed) binary_columns(state,angular,staged_rotors,header,columns);
+        else header+=",\"mass_kg\":"+numbers(state.mass_kg);
+        header+=trajectory_break ? ",\"trajectory_break\":true" : ",\"trajectory_break\":false";
         if (app) header+=host.passive() ? ",\"controllers_active\":false" : ",\"controllers_active\":true";
-        if (angular)
+        if (!packed && angular)
             header += ",\"orientation_xyzw\":" + list(state.orientations_xyzw, vectors) +
                       ",\"centers_m\":" + list(state.centers_m,vectors) +
                       ",\"angular_velocity_rad_s\":" + list(state.angular_velocity_rad_s, vectors) +
                       ",\"angular_momentum_kg_m2_s\":" + list(state.angular_momentum_kg_m2_s, vectors);
-        if (angular && !staged_rotors.empty()) {
+        if (!packed && angular && !staged_rotors.empty()) {
             header+=",\"inertia_kg_m2\":{";
             for (auto i:staged_rotors) {
                 if (i!=staged_rotors.front()) header+=',';
@@ -296,19 +351,22 @@ class Session {
             }
             header+='}';
         }
-        if (!topics.empty()) header += ",\"subscription\":{\"version\":1,\"topics\":" + readings() + "}";
+        if (!topics.empty()) header += ",\"subscription\":{\"version\":1,\"topics\":" + readings(observation) + "}";
         header += '}';
-        // KIN1: little-endian 24-byte prefix, JSON metadata, aligned rows of six doubles.
+        // Both formats use the same prefix and aligned Cartesian rows.
         static_assert(sizeof(Row) == 48 && std::numeric_limits<double>::is_iec559);
         const std::uint32_t offset = static_cast<std::uint32_t>((24+header.size()+7) & ~std::size_t(7));
         const std::uint32_t fields[] = {topology, static_cast<std::uint32_t>(state.rows.size()),
                                         static_cast<std::uint32_t>(header.size()), offset};
-        std::string packet = "TOG_KIN1";
+        std::string packet = packed ? "TOG_KIN2" : "TOG_KIN1";
+        packet.reserve(offset+state.rows.size()*sizeof(Row)+columns.size());
         packet.append(reinterpret_cast<const char*>(fields), sizeof(fields));
         packet += header;
         packet.resize(offset, '\0');
         if (!state.rows.empty()) packet.append(reinterpret_cast<const char*>(state.rows.data()), state.rows.size()*48);
+        packet+=columns;
         socket.binary(packet);
+        trajectory_break=false;
         unpublished=false;
         next_snapshot=Clock::now()+400ms;
         pending = true;
@@ -329,7 +387,7 @@ class Session {
         const auto flag = input.object.count("angular") ? input.at("angular").kind : 't';
         require(flag == 't' || flag == 'f', "Expected an angular flag");
         const auto commands = host.commands();
-        std::vector<Topic> next;
+        std::vector<StatusTopic> next;
         for (const auto& request : requests.array) {
             require(request.object.size() == 3 && request.at("topic").string() == "mod.status",
                     "Unsupported topic");
@@ -396,6 +454,7 @@ class Session {
                 for (const auto& spec:host.specification()) catalog.emplace(spec.id,spec);
                 topics.clear();
                 event_cursor=0;
+                trajectory_break=false;
                 ++topology;
             }
             return ",\"result\":"+result.json;
@@ -589,8 +648,10 @@ class Session {
     }
 
 public:
-    Session(local::Socket& socket, const Options& options)
-        : socket(socket), config(options), host(options.spec) {
+    Session(local::Socket& socket, const Options& options,const Json& hello)
+        : socket(socket), config(options), host(options.spec),
+          packed(hello.object.count("kinematic_format") && hello.at("kinematic_format").string()==kin2),
+          batch_events(hello.object.count("event_batches") && integer(hello.at("event_batches"))==1) {
         host.load(config.mods);
         if (!config.application.empty())
             app=load_application(config.application,config.spec,config.mods);
@@ -649,7 +710,7 @@ void serve(local::Socket& client, const Options& config, const std::string& key)
         const auto& auth = json.at("auth").string();
         if (!authenticated(auth, key) ||
             (json.object.count("protocol") && json.at("protocol").string() != protocol)) break;
-        Session session(client, config);
+        Session session(client,config,json);
         session.run();
         return;
     }

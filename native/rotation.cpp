@@ -3,16 +3,25 @@
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <unordered_map>
 
 namespace orbit::detail {
 namespace {
 // The same 0.1 degree maximum angular excursion as kinematic contact sweeps.
-constexpr double max_angle = 0.0017453292519943296;
+constexpr double max_angle = chord_angle;
 constexpr std::size_t max_steps = 1'000'000;
 
 double norm(const Vec3& v) { return std::hypot(v[0], v[1], v[2]); }
+
+bool finite_norm(const Vec3& v) {
+    // For three components below half the limit the norm cannot overflow.
+    // Retain hypot's scaled check at the boundary (including NaN and Inf).
+    constexpr auto half=std::numeric_limits<double>::max()/2;
+    if (std::abs(v[0])<=half && std::abs(v[1])<=half && std::abs(v[2])<=half) return true;
+    return std::isfinite(norm(v));
+}
 
 Vec3 cross(const Vec3& a, const Vec3& b) {
     return {a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]};
@@ -73,11 +82,12 @@ Vec3 unrotate(const Quaternion& q,const Vec3& v) {
     return rotate_vector({-q[0],-q[1],-q[2],q[3]},v);
 }
 
-Spin derivative(const Spin& spin, double t, const RotationLaw& law, const std::vector<AngularLoad>& loads) {
+Spin derivative(const Spin& spin, double t, const RotationLaw& law, const AngularLoads& loads) {
     const auto [x,y,z,w]=spin.q;
     const auto omega=law.profile ? spin.angular : body_rate(spin,law.inverse);
     const auto [a,b,c]=omega;
     Spin d{{.5*(w*a+y*c-z*b),.5*(w*b+z*a-x*c),.5*(w*c+x*b-y*a),-.5*(x*a+y*b+z*c)},{}};
+    if (!law.profile && loads.empty()) return d;
     Tensor inertia{};
     Vec3 center{};
     if (law.profile) center=center_at(*law.profile,law.mass_at(t),&inertia);
@@ -102,7 +112,7 @@ Spin derivative(const Spin& spin, double t, const RotationLaw& law, const std::v
 }
 
 Spin integrate(const Spin& first, double t, double end, const RotationLaw& law,
-               const std::vector<AngularLoad>& loads) {
+               const AngularLoads& loads) {
     const double h=end-t;
     const auto stage=[&](const Spin& d,double dt) {
         return Spin{normalized(plus(first.q,d.q,dt)),plus(first.angular,d.angular,dt)};
@@ -116,7 +126,7 @@ Spin integrate(const Spin& first, double t, double end, const RotationLaw& law,
     out.q=normalized(out.q);
     for (int j=0;j<3;++j)
         out.angular[j]+=h/6*(a.angular[j]+2*(b.angular[j]+c.angular[j])+d.angular[j]);
-    if (!std::isfinite(norm(out.angular)) || (!law.profile && !std::isfinite(norm(body_rate(out,law.inverse)))))
+    if (!finite_norm(out.angular) || (!law.profile && !finite_norm(body_rate(out,law.inverse))))
         throw std::runtime_error("Non-finite rotational state");
     return out;
 }
@@ -125,7 +135,7 @@ Spin integrate(const Spin& first, double t, double end, const RotationLaw& law,
 // a line segment and the inertia is nondecreasing in mass in the PSD order.
 struct Bounds {
     double inverse, angle=max_angle, acceleration=0., max_dt;
-    Bounds(const RotationLaw& law, const std::vector<AngularLoad>& loads, double begin, double end)
+    Bounds(const RotationLaw& law, const AngularLoads& loads, double begin, double end)
         :inverse(inverse_bound(law.inverse)),max_dt(end-begin) {
         Vec3 first{},last{};
         if (law.profile) {
@@ -165,7 +175,38 @@ struct Bounds {
         return divisor==0 ? max_dt : std::min(max_dt,angle/divisor);
     }
 };
+// A torque-free diagonal tensor has constant body rate only for spin
+// within one eigenspace. Do not classify nearly equal moments as equal.
+bool principal(const Tensor& tensor,const Vec3& v) {
+    if (tensor[3]!=0. || tensor[4]!=0. || tensor[5]!=0.) return false;
+    for (int i=0;i<3;++i) for (int j=i+1;j<3;++j)
+        if (v[i]!=0. && v[j]!=0. && tensor[i]!=tensor[j]) return false;
+    return true;
+}
 } // namespace
+
+UniformRotation::UniformRotation(Quaternion initial,const Vec3& omega,double time)
+    :q(initial),epoch(time),speed(norm(omega)) {
+    const double length=std::hypot(std::hypot(q[0],q[1]),std::hypot(q[2],q[3]));
+    if (!std::isfinite(length) || !std::isfinite(epoch) || std::abs(length-1.)>1.e-10 ||
+        !std::isfinite(speed)) throw std::invalid_argument("Invalid orientation or body angular velocity");
+    for (auto& x:q) x/=length;
+    if (speed==0.) return;
+    // Body-axis rate. q(t) = q0 * exp(omega * dt / 2).
+    const double i=omega[0]/speed,j=omega[1]/speed,k=omega[2]/speed;
+    const auto [x,y,z,w]=q;
+    tangent={w*i+y*k-z*j,w*j+z*i-x*k,w*k+x*j-y*i,-x*i-y*j-z*k};
+}
+
+Quaternion UniformRotation::at(double t) const {
+    if (speed==0.) return q;
+    const double half=.5*speed*(t-epoch);
+    if (!std::isfinite(half)) throw std::invalid_argument("Rotation angle overflow");
+    const double c=std::cos(half),s=std::sin(half);
+    Quaternion value;
+    for (int j=0;j<4;++j) value[j]=c*q[j]+s*tangent[j];
+    return value;
+}
 
 Vec3 rotate_vector(const Quaternion& q, const Vec3& v) {
     const auto [x, y, z, w] = q;
@@ -213,17 +254,27 @@ void Rotation::rebind(const std::vector<BodySpec>& bodies, std::size_t rails, do
         next.push_back({b.id,i,b.radius_m>0 && has_offset(b),staged,inverse,spin});
     }
     rotors_.swap(next);
+    moving_=std::any_of(rotors_.begin(),rotors_.end(),[](const Rotor& r){return r.spin.angular!=Vec3{};});
 }
 
-RotationWindow Rotation::advance(double begin, double stop, const Interval& interval,
-                                 const std::vector<BodySpec>& bodies) const {
-    RotationWindow result;
-    if (rotors_.empty() && interval.angular.empty()) return result;
+double Rotation::advance(RotationWindow& out,double begin,double stop,const Interval& interval,
+                         const std::vector<BodySpec>& bodies) const {
     if (!(stop>begin) || !std::isfinite(stop-begin))
         throw std::invalid_argument("Invalid rotational window");
-    result.paths_.reserve(rotors_.size());
+    out.begin_=begin;
+    out.end_=stop;
+    out.source_=this;
+    if (!moving_ && interval.angular.empty()) return stop;
+
     auto curve=interval.variable.begin();
-    for (const auto& r:rotors_) {
+    auto load=interval.angular.begin();
+    std::size_t numeric=0;
+    for (std::size_t i=0;i<rotors_.size();++i) {
+        const auto& r=rotors_[i];
+        const auto first=load;
+        while (load!=interval.angular.end() && load->slot==r.slot) ++load;
+        const AngularLoads loads{first,load};
+        if (loads.empty() && r.spin.angular==Vec3{}) continue;
         RotationLaw law{r.inverse};
         if (r.staged) {
             law.profile=&bodies.at(r.slot);
@@ -231,18 +282,39 @@ RotationWindow Rotation::advance(double begin, double stop, const Interval& inte
             while (curve!=interval.variable.end() && curve->slot<r.slot) ++curve;
             if (curve!=interval.variable.end() && curve->slot==r.slot) law.curve=&*curve;
         }
-        result.paths_.push_back({r.slot,r.contact,law,{},{{begin,r.spin}}});
+        out.paths_.push_back({r.slot,i,r.contact,law,loads,{}});
+        auto& path=out.paths_.back();
+        if (loads.empty() && !law.curve) {
+            const auto omega=r.staged ? r.spin.angular : body_rate(r.spin,r.inverse);
+            Tensor tensor;
+            if (r.staged) center_at(*law.profile,law.mass,&tensor);
+            else tensor=*bodies.at(r.slot).inertia_kg_m2;
+            if (principal(tensor,omega)) {
+                path.uniform.emplace(r.spin.q,omega,begin);
+                if (r.contact) out.contact_rate_=std::max(out.contact_rate_,path.uniform->speed);
+                continue;
+            }
+        }
+        ++numeric;
     }
-    for (const auto& load:interval.angular) {
-        auto it=std::lower_bound(result.paths_.begin(),result.paths_.end(),load.slot,
-            [](const auto& path,std::size_t slot){ return path.slot<slot; });
-        if (it==result.paths_.end() || it->slot!=load.slot)
-            throw std::invalid_argument("Invalid torque target");
-        it->loads.push_back(load);
-    }
-    std::size_t steps=0;
-    for (auto& path:result.paths_) {
-        if (path.loads.empty() && path.nodes.front().spin.angular==Vec3{}) continue;
+    if (load!=interval.angular.end()) throw std::invalid_argument("Invalid torque target");
+
+    // One contiguous arena for all moving rotors. A long numerical request
+    // may commit a shorter common prefix, just like a full IAS15 step buffer.
+    std::size_t remaining=max_steps;
+    for (auto& path:out.paths_) {
+        path.first=out.nodes_.size();
+        const auto& initial=rotors_[path.rotor].spin;
+        if (path.uniform) {
+            out.nodes_.push_back({stop,{normalized(path.uniform->at(stop)),initial.angular}});
+            path.count=1;
+            continue;
+        }
+        out.nodes_.push_back({begin,initial});
+        const std::size_t quota=remaining/numeric;
+        --numeric;
+        if (!quota) throw std::length_error("Too many dynamic rotors");
+        std::size_t steps=0;
         for (double t=begin;t<stop;) {
             double end=stop;
             if (path.law.curve) {
@@ -251,24 +323,37 @@ RotationWindow Rotation::advance(double begin, double stop, const Interval& inte
                 if (edge!=edges.end()) end=std::min(end,*edge);
             }
             const Bounds bounds(path.law,path.loads,t,end);
+            // With a fixed tensor and no applied torque the body rate can
+            // vary but the step bound depends only on the conserved L.
+            const bool free_top=path.loads.empty() && !path.law.profile;
+            const double free_step=free_top ? bounds.step(initial,false) : 0.;
             while (t<end) {
-                if (++steps>max_steps) throw std::length_error("Reduce the rotational window");
-                const auto& spin=path.nodes.back().spin;
-                const double dt=std::min(end-t,bounds.step(spin,path.law.profile!=nullptr));
+                const auto& spin=out.nodes_.back().spin;
+                const double dt=std::min(end-t,free_top ? free_step : bounds.step(spin,path.law.profile!=nullptr));
                 double next=dt==end-t ? end : std::min(end,t+dt);
                 if (next-t>dt) next=std::nextafter(next,t);
                 if (!(next>t)) throw std::length_error("Angular step below time resolution");
                 auto advanced=integrate(spin,t,next,path.law,path.loads);
-                path.nodes.push_back({next,advanced});
+                out.nodes_.push_back({next,advanced});
                 t=next;
+                if (++steps==quota) { stop=t; break; }
             }
         }
+        remaining-=steps;
+        path.count=steps+1;
     }
-    return result;
+    // World truncates once, after the contact limit and IAS15 prefix are known.
+    return stop;
 }
 
-void Rotation::commit(RotationWindow&& window) noexcept {
-    for (std::size_t i=0;i<rotors_.size();++i) rotors_[i].spin=window.paths_[i].nodes.back().spin;
+void Rotation::commit(RotationWindow& window) noexcept {
+    moving_=false;
+    for (const auto& path:window.paths_) {
+        auto& spin=rotors_[path.rotor].spin;
+        spin=window.nodes_[path.first+path.count-1].spin;
+        moving_|=spin.angular!=Vec3{};
+    }
+    window.clear();
 }
 
 void Rotation::properties(State& state) const {
@@ -280,39 +365,65 @@ void Rotation::properties(State& state) const {
     }
 }
 
+void RotationWindow::clear() noexcept {
+    source_=nullptr;
+    contact_rate_=0.;
+    paths_.clear();
+    nodes_.clear();
+    // Keep ordinary frame storage, but do not pin a long seek's high-water mark.
+    if (nodes_.capacity()>65536) std::vector<Node>().swap(nodes_);
+}
+
 Quaternion RotationWindow::orientation(std::size_t slot, double t) const {
+    if (!source_ || !std::isfinite(t) || t<begin_ || t>end_)
+        throw std::invalid_argument("Missing dynamic orientation");
     const auto path=std::lower_bound(paths_.begin(),paths_.end(),slot,
         [](const auto& p,std::size_t index){return p.slot<index;});
-    if (path==paths_.end() || path->slot!=slot || !std::isfinite(t) ||
-        t<path->nodes.front().time || (path->nodes.size()>1 && t>path->nodes.back().time))
-        throw std::invalid_argument("Missing dynamic orientation");
-    if (path->nodes.size()==1) return path->nodes.front().spin.q;
-    const auto it=std::lower_bound(path->nodes.begin(),path->nodes.end(),t,
+    if (path==paths_.end() || path->slot!=slot) {
+        // A stationary body can still have an offset contact or body force.
+        const auto& rotors=source_->rotors_;
+        const auto r=std::lower_bound(rotors.begin(),rotors.end(),slot,
+            [](const auto& p,std::size_t index){return p.slot<index;});
+        if (r==rotors.end() || r->slot!=slot) throw std::invalid_argument("Missing dynamic orientation");
+        return r->spin.q;
+    }
+    if (t==begin_) return source_->rotors_[path->rotor].spin.q;
+    if (path->uniform) return normalized(path->uniform->at(t));
+    const auto first=nodes_.begin()+path->first;
+    const auto it=std::lower_bound(first,first+path->count,t,
         [](const Node& node,double at){return node.time<at;});
+    if (it==first+path->count) throw std::logic_error("Incomplete rotation prefix");
     if (it->time==t) return it->spin.q;
-    // An extra IAS15 or Rail endpoint observes the same angular trajectory
-    // without splitting or otherwise perturbing any accepted rotation step.
     const auto& left=*std::prev(it);
     return integrate(left.spin,left.time,t,path->law,path->loads).q;
 }
 
-// IAS15 can finish a shorter prefix when its trajectory buffer fills.
 void RotationWindow::truncate(double stop) {
+    if (!(stop>begin_ && stop<=end_)) throw std::logic_error("Invalid rotation prefix");
     for (auto& path:paths_) {
-        if (path.nodes.size()==1) continue;
-        auto it=std::lower_bound(path.nodes.begin(),path.nodes.end(),stop,
+        auto first=nodes_.begin()+path.first;
+        if (path.uniform) {
+            first->time=stop;
+            first->spin.q=normalized(path.uniform->at(stop));
+            continue;
+        }
+        auto it=std::lower_bound(first,first+path.count,stop,
             [](const Node& n,double t){return n.time<t;});
-        if (it==path.nodes.end() || it==path.nodes.begin()) throw std::logic_error("Invalid rotation prefix");
+        if (it==first+path.count || it==first) throw std::logic_error("Invalid rotation prefix");
         if (it->time!=stop) {
             const auto& prev=*std::prev(it);
             *it={stop,integrate(prev.spin,prev.time,stop,path.law,path.loads)};
         }
-        path.nodes.erase(std::next(it),path.nodes.end());
+        path.count=std::size_t(it-first)+1;
     }
+    end_=stop;
 }
 
 void RotationWindow::add_edges(double start,double end,std::vector<double>& grid) const {
-    for (const auto& path:paths_) if (path.contact)
-        for (const auto& node:path.nodes) if (node.time>start && node.time<end) grid.push_back(node.time);
+    for (const auto& path:paths_) if (path.contact && !path.uniform)
+        for (std::size_t i=1;i<path.count;++i) {
+            const auto t=nodes_[path.first+i].time;
+            if (t>start && t<end) grid.push_back(t);
+        }
 }
 } // namespace orbit::detail

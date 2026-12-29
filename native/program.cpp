@@ -85,6 +85,21 @@ std::vector<double> Interval::masses(const std::vector<double>& times) const {
     return out;
 }
 
+std::vector<double> Interval::masses(const std::vector<double>& times,
+                                     const std::vector<std::size_t>& slots) const {
+    if (slots.size()==fixed.size()) return masses(times);
+    std::vector<double> out(times.size()*slots.size());
+    auto curve=variable.begin();
+    for (std::size_t k=0;k<slots.size();++k) {
+        const auto slot=slots[k];
+        while (curve!=variable.end() && curve->slot<slot) ++curve;
+        const bool changing=curve!=variable.end() && curve->slot==slot;
+        for (std::size_t i=0;i<times.size();++i)
+            out[i*slots.size()+k]=changing ? curve->at(times[i]) : fixed[slot];
+    }
+    return out;
+}
+
 Schedule::Schedule(const std::vector<BodySpec>& bodies, std::size_t rails, const Slots& slots,
                    const Geometry& geometry, std::vector<Input> inputs):commands(std::move(inputs)) {
     for (std::size_t i=0;i<commands.size();++i) {
@@ -231,6 +246,11 @@ Interval Schedule::at(const std::vector<BodySpec>& bodies, std::size_t rails, co
         row[14]=mass[i][2];
         out.rows.push_back(row);
     }
+    // Group once at a schedule boundary. The order of superposed torques
+    // within a body must remain exactly the original command order.
+    const auto by_slot=[](const AngularLoad& a,const AngularLoad& b){return a.slot<b.slot;};
+    if (!std::is_sorted(out.angular.begin(),out.angular.end(),by_slot))
+        std::stable_sort(out.angular.begin(),out.angular.end(),by_slot);
     return out;
 }
 

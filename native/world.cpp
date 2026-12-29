@@ -74,9 +74,11 @@ struct Physical {
     Schedule schedule;
     Interval interval;
     detail::Rotation rotation;
+    // Transaction-local scratch. Not copied into checkpoints or forks.
+    detail::RotationWindow angular;
 
     Physical(const WorldSpec& spec, const std::vector<BodySpec>& dynamic, double time,
-             const std::vector<Input>& inputs, const SolverImage& saved,const ContactQuery* query)
+             const std::vector<Input>& inputs, const SolverImage* saved,const ContactQuery* query)
         : kernel(std::make_unique<Kernel>(spec,dynamic,time,saved)),
           layout(*kernel,dynamic,query),
           schedule(layout.bodies,layout.rails,layout.slots,layout.geometry,inputs),
@@ -140,7 +142,7 @@ struct Checkpoint::Data {
     std::optional<ContactQuery> query;
     std::vector<BodySpec> dynamic;
     std::vector<Input> inputs;
-    SolverImage simulation;
+    std::shared_ptr<const SolverImage> simulation;
     Generations generation;
     Touching touching;
     detail::Rotation rotation;
@@ -175,8 +177,8 @@ struct World::Impl {
                 query.reset();
             }
         }
-        physics=std::make_unique<Physical>(spec,d.dynamic,d.time,d.inputs,d.simulation,query ? &*query : nullptr);
-        if (!d.simulation.empty()) physics->rotation=d.rotation;
+        physics=std::make_unique<Physical>(spec,d.dynamic,d.time,d.inputs,d.simulation.get(),query ? &*query : nullptr);
+        if (d.simulation) physics->rotation=d.rotation;
         if (spec.mode==Mode::Rail) spec.rail_sha256=physics->kernel->rail_digest();
         for (const auto& b:physics->layout.bodies) generation.try_emplace(b.id,1);
         if (spec.contacts) jolt=std::make_unique<detail::JoltContacts>(spec.jolt_executable,query.has_value());
@@ -187,10 +189,10 @@ struct World::Impl {
         return *physics;
     }
 
-    void restore(const SolverImage& saved) {
+    void restore() {
         auto& p=*physics;
         try {
-            p.kernel->rollback(saved,p.interval.rows);
+            p.kernel->rollback(p.interval.rows);
         } catch (...) {
             p.kernel.reset();
             throw;
@@ -207,7 +209,7 @@ struct World::Impl {
         }
         Schedule candidate(p.layout.bodies,p.layout.rails,p.layout.slots,p.layout.geometry,std::move(inputs));
         auto interval=p.at(candidate,now);
-        const auto saved=p.kernel->save();
+        p.kernel->prepare_rollback();
         try {
             std::vector<Event> staged;
             apply_boundary(p,candidate,now,first_new,staged);
@@ -218,7 +220,7 @@ struct World::Impl {
             p.schedule=std::move(candidate);
             ++revision;
         } catch (...) {
-            restore(saved);
+            restore();
             throw;
         }
     }
@@ -267,7 +269,7 @@ struct World::Impl {
             else ++i;
         }
         validate(spec,dynamic);
-        auto candidate=std::make_unique<Physical>(spec,dynamic,now,inputs,SolverImage{},query ? &*query : nullptr);
+        auto candidate=std::make_unique<Physical>(spec,dynamic,now,inputs,nullptr,query ? &*query : nullptr);
         candidate->rotation=p.rotation;
         candidate->rotation.rebind(candidate->layout.bodies,candidate->layout.rails,now);
         publish(journal,staged,journal_base);
@@ -285,8 +287,26 @@ struct World::Impl {
         if (!jolt || width<2 || width==p.layout.rails) return;
         if (p.layout.rails && (query || stop-begin>10.) && overlaps.empty() &&
             p.kernel->rail_clearance(p.layout.bodies,p.layout.geometry.included())) return;
+        const auto& all=p.layout.geometry.shapes();
+        if (all.slots.size()<2) return;
         grid.push_back(begin);
+        const auto orbit_knots=grid.size();
         p.layout.geometry.add_edges(begin,stop,grid,&angular);
+        // Amortize the broad phase only for large, rotation-refined grids.
+        // Every retained candidate still uses the exact original time knots.
+        std::optional<detail::SweepSet> subset;
+        if (all.slots.size()>=16 && grid.size()>=orbit_knots+8) {
+            const auto mask=p.kernel->sweep_candidates(p.layout.bodies,p.layout.geometry.included());
+            if (!mask.empty()) {
+                subset=all.select(mask);
+                if (subset->slots.size()<2) {
+                    overlaps.clear();
+                    return;
+                }
+            }
+        }
+        const auto& selected=subset ? *subset : all;
+        const auto& slots=selected.slots;
         const auto from=std::upper_bound(p.schedule.edges.begin(),p.schedule.edges.end(),begin);
         const auto to=std::lower_bound(from,p.schedule.edges.end(),stop);
         grid.insert(grid.end(),from,to);
@@ -309,12 +329,12 @@ struct World::Impl {
         }
         std::sort(grid.begin(),grid.end());
         grid.erase(std::unique(grid.begin(),grid.end()),grid.end());
-        const auto stride=std::max<std::size_t>(1,max_rows/width-1);
+        const auto stride=std::max<std::size_t>(1,max_rows/slots.size()-1);
         for (std::size_t first=0;first+1<grid.size();first+=stride) {
             const std::vector<double> times(grid.begin()+first,
                     grid.begin()+std::min(first+stride+1,grid.size()));
-            auto hits=p.layout.geometry.sweep(*jolt,times,p.kernel->sample(times),
-                                              p.interval.masses(times),overlaps,&angular);
+            auto hits=p.layout.geometry.sweep(*jolt,selected,times,p.kernel->sample(times,&slots),
+                                              p.interval.masses(times,slots),overlaps,&angular);
             events.insert(events.end(),std::make_move_iterator(hits.begin()),
                           std::make_move_iterator(hits.end()));
         }
@@ -393,7 +413,7 @@ struct World::Impl {
         target=std::min(target,limit);
         while (p.kernel->time_s()<target || accept) {
             const auto begin=p.kernel->time_s();
-            const auto saved=p.kernel->save();
+            p.kernel->prepare_rollback();
             auto overlaps=touching;
             std::vector<Event> staged;
             Controls control;
@@ -414,20 +434,20 @@ struct World::Impl {
                     finish(begin);
                     break;
                 }
-                const auto until=std::min({target,p.interval.stop,begin+spec.window_s});
-                require(until>begin,"Requested window is below clock resolution");
+                const auto requested=std::min({target,p.interval.stop,begin+spec.window_s});
+                require(requested>begin,"Requested window is below clock resolution");
                 // Torque and point loads depend on time, mass and attitude only.
                 // IAS15 can sample a body-fixed force on the same trajectory
                 // at any trial epoch. Only the accepted prefix commits.
-                const auto rotate=[&](double end) {
-                    return p.rotation.advance(begin,end,p.interval,p.layout.bodies);
-                };
+                auto& angular=p.angular;
+                auto until=p.rotation.advance(angular,begin,requested,p.interval,p.layout.bodies);
+                if (!orbit_only && jolt && p.layout.geometry.shapes().slots.size()>=2)
+                    until=p.layout.geometry.contact_limit(begin,until,angular);
+                require(until>begin,"Angular sweep below clock resolution");
                 const bool local=p.interval.body_forces;
-                auto angular=local ? rotate(until) : detail::RotationWindow{};
                 auto grid=p.kernel->advance(until,local ? &angular : nullptr,!orbit_only);
                 const double stop=p.kernel->time_s();
-                if (!local) angular=rotate(stop);
-                else if (stop<until) angular.truncate(stop);
+                if (stop<requested) angular.truncate(stop);
                 if (orbit_only) overlaps.clear();
                 else sweep(begin,stop,std::move(grid),overlaps,staged,angular);
                 if (stop==p.interval.stop) {
@@ -438,12 +458,13 @@ struct World::Impl {
                     p.interval=std::move(next);
                 } else finish(stop);
                 touching.swap(overlaps);
-                p.rotation.commit(std::move(angular));
+                p.rotation.commit(angular);
                 p.kernel->commit();
                 if (accept || single) break;
             } catch (...) {
+                p.angular.clear();
                 if (control.exchanged) control.exchange(p);
-                restore(saved);
+                restore();
                 throw;
             }
         }
@@ -603,13 +624,20 @@ std::vector<std::vector<Row>> World::sample(const std::vector<double>& times) co
     const auto& p=impl_->active();
     const auto n=p.layout.bodies.size();
     require(times.size()<=max_rows/std::max<std::size_t>(n,1),"Sample budget exceeded");
-    if (times.empty()) return {};
-    auto flat=p.kernel->sample(times);
-    std::vector<std::vector<Row>> samples;
-    samples.reserve(times.size());
-    for (std::size_t i=0;i<times.size();++i)
-        samples.emplace_back(flat.begin()+i*n,flat.begin()+(i+1)*n);
-    return samples;
+    return p.kernel->sample_epochs(times);
+}
+
+std::vector<Row> World::sample_ranges(const std::vector<SampleRange>& requests) const {
+    const auto& p=impl_->active();
+    const auto width=p.layout.bodies.size();
+    std::size_t count=0;
+    for (const auto& request:requests) {
+        require(request.count && request.first<width && request.count<=width-request.first,
+                "Invalid sample range");
+        require(request.count<=max_rows-count,"Sample budget exceeded");
+        count+=request.count;
+    }
+    return p.kernel->sample_ranges(requests,count);
 }
 
 std::vector<Event> World::events(std::uint64_t after, const std::string& kind) const {

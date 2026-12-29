@@ -105,6 +105,7 @@ constexpr auto ptx=R"ptx(
     .param .u64 positions,
     .param .u64 results,
     .param .u32 count,
+    .param .u32 sources,
     .param .f64 gravity,
     .param .f64 eps2
 ) {
@@ -119,6 +120,7 @@ constexpr auto ptx=R"ptx(
     mad.lo.u32 %r4, %r1, %r2, %r3;
     setp.ge.u32 %p, %r4, %r0;
     @%p bra done;
+    ld.param.u32 %r0, [sources];
     ld.param.u64 %a0, [positions];
     ld.param.u64 %a1, [results];
     ld.param.f64 %d0, [gravity];
@@ -137,8 +139,6 @@ source_loop:
     @%p bra next_source;
     ld.global.v2.f64 {%d8,%d9}, [%a0];
     ld.global.v2.f64 {%d10,%d11}, [%a0+16];
-    setp.eq.f64 %p, %d11, 0d0000000000000000;
-    @%p bra next_source;
     sub.rn.f64 %d8, %d8, %d2;
     sub.rn.f64 %d9, %d9, %d3;
     sub.rn.f64 %d10, %d10, %d4;
@@ -193,7 +193,7 @@ class CudaGravity final : public Gravity {
     Handle function_=nullptr;
     Address input_=0,output_=0;
 public:
-    explicit CudaGravity(size_t count):Gravity(count) {
+    CudaGravity(size_t count,size_t active):Gravity(count,active) {
         Handle module=nullptr;
         api_.check(api_.load(&module,ptx),"PTX JIT compilation");
         api_.check(api_.function(&function_,module,"orbit_direct"),"kernel lookup");
@@ -206,7 +206,8 @@ public:
     bool evaluate(double G,double eps2) noexcept override {
         unsigned count=static_cast<unsigned>(rows.size());
         if (!count) return true;
-        void* args[]{&input_,&output_,&count,&G,&eps2};
+        unsigned active=static_cast<unsigned>(sources);
+        void* args[]{&input_,&output_,&count,&active,&G,&eps2};
         const auto bytes=rows.size()*sizeof(GravityRow);
         int code=api_.push(context_.value);
         if (!code) {
@@ -233,7 +234,7 @@ std::string cuda_device() {
     return std::string(model)+" / CUDA "+std::to_string(version/1000)+"."+std::to_string((version%1000)/10);
 }
 
-std::unique_ptr<Gravity> create_cuda(std::size_t bodies) {
-    return std::make_unique<CudaGravity>(bodies);
+std::unique_ptr<Gravity> create_cuda(std::size_t bodies,std::size_t sources) {
+    return std::make_unique<CudaGravity>(bodies,sources);
 }
 } // namespace orbit::detail

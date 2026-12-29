@@ -20,6 +20,10 @@ For each body, `body_id` identifies the object, `generation` distinguishes repla
 
 ### The frame that unblocks the next command
 
+Optionally add `"kinematic_format":"the_orbit_game.kinematics.v2"` and/or `"event_batches":1` to the authentication object. Use the returned `init` values. Legacy connections keep KIN1 and individual events. With batching, validate all consecutive sequences in `flight.events.events` before delivering its 1–256 event objects in order. Only state frames consume credit.
+
+KIN2 uses the same 24-byte prefix and aligned row layout with magic `TOG_KIN2`. After N Cartesian rows, little-endian FP64 columns follow in catalog order. The JSON integer `kin2_flags` uses bit 0 to enable angular data. The mass column is always present. When enabled, angular data consists of XYZW orientation, center, angular velocity and angular momentum in that order. The widths are 1, 4, 3, 3 and 3. Bits 1 through 5 indicate that the corresponding column stores one row repeated N times (N > 1). If the header contains `inertia_ids`, append one six-value tensor for each listed ID. Validate catalog membership, uniqueness, sizes, finiteness and flag combinations before accepting the frame. The Viewer restores the same public arrays for both formats.
+
 Acknowledge every valid kinematic frame, including the first empty one. Use its actual sequence number.
 
 ```json
@@ -97,6 +101,8 @@ All sizes and offsets are in bytes. Integers and FP64 values use little-endian o
 | Payload | 48 bytes per body in catalog order, `x,y,z,vx,vy,vz` in m and m/s | Application-defined bytes attached to a successful `command_ack` |
 
 For KIN1, validate the session, revision, increasing frame sequence, row count and finite values. The JSON header includes `t`, `mass_kg` and optional orientation, center, angular velocity and angular momentum arrays. Staged rotors can supply a body-ID map of current `inertia_kg_m2`. A `contact.begin` event comes from Jolt. Interpolated positions are for drawing only.
+
+The optional boolean `trajectory_break` marks the first state frame after one or more velocity impulses. Seek progress does not consume this flag. Discard interpolation history at a break or catalog change. For a same-time state with identical motion, acknowledge the new frame but keep the presentation clock. Older servers may omit the flag.
 
 ### OrbitGame forecast example
 

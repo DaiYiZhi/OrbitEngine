@@ -21,6 +21,16 @@ struct RotationLimits {
     double delay_s{};
 };
 
+struct StatusTopic {
+    std::string mod;
+    Handle handle;
+};
+
+struct Observation {
+    State state;
+    std::vector<std::optional<std::vector<double>>> readings;
+};
+
 class HostCheckpoint {
     struct Data;
     std::shared_ptr<const Data> data_;
@@ -60,6 +70,9 @@ public:
     double time_s() const;
     std::uint64_t revision() const;
     State state() const;
+    // One committed frame. Missing readings denote rejected status calls,
+    // never a disabled controller. No view survives the batch.
+    Observation observe(const std::vector<StatusTopic>& topics);
     std::vector<Event> events(std::uint64_t after=0, const std::string& kind={}) const;
     // Keep records until both the external reader and mods have consumed them.
     void discard_events_through(std::uint64_t sequence);

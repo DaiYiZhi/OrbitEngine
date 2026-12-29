@@ -325,8 +325,13 @@ void Socket::send(unsigned opcode, std::string_view data) {
             header += static_cast<char>(std::uint64_t(data.size()) >> bits);
     }
     const auto deadline = Clock::now()+5s;
-    write(header, deadline);
-    write(data, deadline);
+    if (data.size()<=65536) {
+        header.append(data);
+        write(header,deadline);
+    } else {
+        write(header,deadline);
+        write(data,deadline);
+    }
 }
 
 void Socket::close(unsigned code) noexcept {

@@ -29,21 +29,36 @@ public:
     JoltContacts& operator=(JoltContacts&&) noexcept;
 };
 
+// Ordered indices into the original catalog. A reduced set keeps the
+// original translation anchor, owner labels, and chronological sweep grid.
+struct SweepSet {
+    std::vector<std::size_t> slots;
+    std::vector<bool> offset;
+    std::vector<double> radii;
+    std::vector<std::uint32_t> owners;
+    std::optional<std::size_t> anchor;
+    SweepSet select(const std::vector<unsigned char>& keep) const;
+};
+
+inline constexpr double chord_angle=0.0017453292519943296; // 0.1 degrees
+
 class Geometry {
     struct Data;
     std::shared_ptr<const Data> data_;
 public:
     Geometry(const std::vector<BodySpec>& bodies, std::size_t rail_count,const ContactQuery* query=nullptr);
     const std::vector<bool>& included() const;
+    const SweepSet& shapes() const;
     void validate_mass_range(std::size_t index, double low, double high) const;
     void validate_rotation(std::size_t index) const;
     void properties(State& s, const Rotation* rotation = nullptr) const;
+    double contact_limit(double start,double end,const RotationWindow& rotation) const;
     void add_edges(double start, double end, std::vector<double>& times,
                    const RotationWindow* rotation = nullptr) const;
 
-    // Input rows and masses are time-major. Only a complete reply for the
+    // Input rows and masses are time-major in the selected slot order. Only a complete reply for the
     // entire grid replaces the caller's staged overlap set.
-    std::vector<Event> sweep(JoltContacts& jolt, const std::vector<double>& times,
+    std::vector<Event> sweep(JoltContacts& jolt, const SweepSet& selected, const std::vector<double>& times,
                              const std::vector<Row>& states, const std::vector<double>& masses,
                              Touching& touching, const RotationWindow* rotation = nullptr) const;
 };

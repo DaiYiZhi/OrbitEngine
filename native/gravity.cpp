@@ -33,7 +33,7 @@ void scalar(const GravityRow* rows,GravityRow* out,size_t count,size_t first,siz
     for (size_t i=first;i<last;++i) {
         double x=0,y=0,z=0;
         for (size_t j=0;j<count;++j) {
-            if (i==j || rows[j][3]==0) continue;
+            if (i==j) continue;
             const double dx=rows[j][0]-rows[i][0];
             const double dy=rows[j][1]-rows[i][1];
             const double dz=rows[j][2]-rows[i][2];
@@ -62,7 +62,6 @@ void avx2(const GravityRow* rows,GravityRow* out,size_t count,size_t first,size_
         auto ax=_mm256_setzero_pd(),ay=ax,az=ax;
         for (size_t j=0;j<count;++j) {
             const auto& s=rows[j];
-            if (s[3]==0) continue;
             const auto dx=_mm256_sub_pd(_mm256_set1_pd(s[0]),x);
             const auto dy=_mm256_sub_pd(_mm256_set1_pd(s[1]),y);
             const auto dz=_mm256_sub_pd(_mm256_set1_pd(s[2]),z);
@@ -93,7 +92,7 @@ void avx2(const GravityRow* rows,GravityRow* out,size_t count,size_t first,size_
 
 // Each instance owns its threads and work buffers. A generation barrier
 // publishes one immutable stage, then waits for disjoint target blocks.
-// No locking during the N² work and no background spin between stages.
+// No locking during the pair sums and no background spin between stages.
 class Direct final : public Gravity {
     std::vector<std::thread> workers_;
     std::mutex mutex_;
@@ -110,7 +109,7 @@ class Direct final : public Gravity {
         const size_t groups=(n+3)/4;
         const size_t first=4*(rank*groups/threads_);
         const size_t last=std::min(n,4*((rank+1)*groups/threads_));
-        job_(rows.data(),accelerations.data(),n,first,last,g_,eps2_);
+        job_(rows.data(),accelerations.data(),sources,first,last,g_,eps2_);
     }
     void worker(unsigned rank) {
         std::uint64_t seen=0;
@@ -134,7 +133,7 @@ class Direct final : public Gravity {
         for (auto& t:workers_) t.join();
     }
 public:
-    Direct(size_t n,unsigned threads):Gravity(n),threads_(threads) {
+    Direct(size_t n,size_t active,unsigned threads):Gravity(n,active),threads_(threads) {
 #ifdef ORBIT_AVX2
         if (vectorized()) job_=avx2;
 #endif
@@ -201,13 +200,13 @@ GravityInfo gravity_info(const WorldSpec& spec,std::size_t bodies) {
     return {vectorized() && bodies>=4 ? "direct-avx2" : "direct-scalar","CPU",static_cast<unsigned>(threads)};
 }
 
-std::unique_ptr<detail::Gravity> detail::create_gravity(const WorldSpec& spec,std::size_t bodies) {
+std::unique_ptr<detail::Gravity> detail::create_gravity(const WorldSpec& spec,std::size_t bodies,std::size_t sources) {
     validate(spec);
     if (spec.gravity_backend==GravityBackend::Reference) return {};
 #ifdef ORBIT_BUILD_GPU
-    if (spec.gravity_backend==GravityBackend::OpenCL) return create_opencl(bodies);
-    if (spec.gravity_backend==GravityBackend::CUDA) return create_cuda(bodies);
+    if (spec.gravity_backend==GravityBackend::OpenCL) return create_opencl(bodies,sources);
+    if (spec.gravity_backend==GravityBackend::CUDA) return create_cuda(bodies,sources);
 #endif
-    return std::make_unique<Direct>(bodies,gravity_info(spec,bodies).threads);
+    return std::make_unique<Direct>(bodies,sources,gravity_info(spec,bodies).threads);
 }
 } // namespace orbit

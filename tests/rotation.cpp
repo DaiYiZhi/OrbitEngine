@@ -148,6 +148,24 @@ void rotating_contact() {
     const double angle=std::acos(-1.)/2-2*std::asin(.05);
     near(events[0].time_s,std::sqrt(2*angle),2e-6);
     near(world.state().orientations_xyzw[0],{0.,0.,std::sin(1.),std::cos(1.)});
+    // Put an unrelated offset shape before the true pair and enough distant
+    // objects to enable screening. The selected times must still be Jolt's.
+    std::vector<BodySpec> fleet;
+    for (int i=0;i<40;++i) {
+        auto spare=target;
+        spare.id="spare"+std::to_string(i);
+        spare.position_m={100.+i*20.,0.,0.};
+        if (!i) spare.shape_center_m={.01,0.,0.};
+        fleet.push_back(spare);
+    }
+    fleet.push_back(body);
+    fleet.push_back(target);
+    World large(spec,fleet);
+    large.schedule_many({z_torque()});
+    large.advance_to(2.);
+    const auto screened=large.events(0,"contact.begin");
+    check(screened.size()==1 && screened[0].bodies==events[0].bodies);
+    near(screened[0].time_s,events[0].time_s,2.e-6);
     World isolated({}, {body,target});
     isolated.schedule_many({z_torque()});
     isolated.advance_to(2.);
@@ -320,6 +338,95 @@ void staged_contact() {
           after.angular_momentum_kg_m2_s==before.angular_momentum_kg_m2_s);
 }
 
+void long_coast() {
+    const double pi=std::acos(-1.);
+    auto top=rotor();
+    top.angular_velocity_rad_s={0.,0.,pi/18.};
+    auto principal=top;
+    principal.id="axis";
+    principal.inertia_kg_m2=Tensor{2.,3.,4.,0.,0.,0.};
+    principal.angular_velocity_rad_s={0.,pi/18.,0.};
+    WorldSpec spec;
+    spec.window_s=21600.;
+    World w(spec,{top,principal});
+    w.advance_to(21600.);
+    auto s=w.state();
+    check(s.time_s==21600.);
+    for (int i=0;i<2;++i) near(s.orientations_xyzw[i],{0.,0.,0.,1.});
+    near(s.angular_velocity_rad_s[0],top.angular_velocity_rad_s);
+    near(s.angular_velocity_rad_s[1],principal.angular_velocity_rad_s);
+    auto copy=World::fork(w.checkpoint());
+    w.advance_to(21609.);
+    copy.advance_to(21609.);
+    s=w.state();
+    check(s.orientations_xyzw==copy.state().orientations_xyzw);
+    near(s.orientations_xyzw[0],{0.,0.,std::sqrt(.5),std::sqrt(.5)});
+    near(s.orientations_xyzw[1],{0.,std::sqrt(.5),0.,std::sqrt(.5)});
+
+    // Loaded spin still uses RK4. Its >1,000,000 angular substeps must
+    // split the world into common prefixes, including the analytic body.
+    top.angular_velocity_rad_s={0.,0.,1.};
+    World mixed(spec,{principal,top});
+    auto tau=z_torque();
+    tau.duration_s=1800.;
+    tau.vector={0.,0.,.0002};
+    mixed.schedule_many({tau});
+    mixed.advance_to(1800.);
+    const auto end=mixed.state();
+    check(end.time_s==1800. && mixed.events(0,"torque.begin").size()==1 &&
+          mixed.events(0,"torque.end").size()==1);
+    near(end.angular_velocity_rad_s[1][2],1.18,1.e-8);
+    const double half=.5*1800.*(1.+.5*.0001*1800.);
+    near(end.orientations_xyzw[1][2],std::sin(half),1.e-7);
+    near(end.orientations_xyzw[1][3],std::cos(half),1.e-7);
+    near(end.orientations_xyzw[0],{0.,0.,0.,1.});
+}
+
+void quiet_and_moving() {
+    auto quiet=rotor();
+    quiet.id="quiet";
+    quiet.orientation_xyzw={0.,0.,std::sqrt(.5),std::sqrt(.5)};
+    auto spinning=rotor();
+    spinning.id="spinning";
+    spinning.angular_velocity_rad_s={0.,0.,1.};
+    auto sleep=rotor();
+    sleep.id="sleep";
+    World w({}, {quiet,spinning,sleep,rotor()});
+    Force f;
+    f.body_id="quiet";
+    f.frame=Frame::Body;
+    f.vector={2.,0.,0.};
+    f.duration_s=2.;
+    auto a=z_torque(),b=a;
+    b.body_id=sleep.id;
+    b.start_s=1.;
+    auto c=a;
+    c.vector={0.,0.,-1.};
+    w.schedule_many({f,a,b,c});
+    w.advance_to(1.);
+    near(w.state().orientations_xyzw[2],{0.,0.,0.,1.});
+    w.advance_to(2.);
+    auto s=w.state();
+    near(s.rows[0],{0.,2.,0.,0.,2.,0.});
+    near(s.orientations_xyzw[0],quiet.orientation_xyzw);
+    near(s.orientations_xyzw[1],{0.,0.,std::sin(1.),std::cos(1.)});
+    near(s.angular_velocity_rad_s[2],{0.,0.,1.});
+    near(s.angular_velocity_rad_s[3],{0.,0.,1.});
+
+    // A constant-rate contact needs intermediate chords even without RK4.
+    WorldSpec contact;
+    contact.contacts=true;
+    spinning.radius_m=.05;
+    spinning.shape_center_m={1.,0.,0.};
+    quiet.radius_m=.05;
+    quiet.position_m={0.,1.,0.};
+    World sweep(contact,{spinning,quiet});
+    sweep.advance_to(2.);
+    const auto hits=sweep.events(0,"contact.begin");
+    check(hits.size()==1);
+    near(hits[0].time_s,std::acos(-1.)/2-2*std::asin(.05),2.e-6);
+}
+
 void invalid_inputs() {
     auto body=rotor();
     body.inertia_kg_m2=Tensor{0.,2.,2.,0.,0.,0.};
@@ -348,5 +455,7 @@ int main(int argc,char** argv) {
     staged_asymmetric_top();
     mounted_thrust();
     staged_contact();
+    long_coast();
+    quiet_and_moving();
     invalid_inputs();
 }

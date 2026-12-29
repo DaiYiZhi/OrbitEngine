@@ -311,11 +311,19 @@ func _remove() -> void:
 	_request("body.remove",{"body":removal})
 
 
-func _relative(a: int, b: int, column: int) -> Vector3:
+func _relative(a: int, b: int, column: int) -> PackedFloat64Array:
 	var r: PackedFloat64Array = api.rows
 	a = 6*a+column
 	b = 6*b+column
-	return Vector3(r[a]-r[b],r[a+1]-r[b+1],r[a+2]-r[b+2])
+	return PackedFloat64Array([r[a]-r[b],r[a+1]-r[b+1],r[a+2]-r[b+2]])
+
+
+func _cross(a: PackedFloat64Array,b: PackedFloat64Array) -> PackedFloat64Array:
+	return PackedFloat64Array([a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]])
+
+
+func _norm(v: PackedFloat64Array) -> float:
+	return sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2])
 
 
 func _orbits() -> void:
@@ -337,23 +345,41 @@ func _orbits() -> void:
 				continue
 			var p := _relative(i,source,0)
 			var v := _relative(i,source,3)
-			var h := p.cross(v)
+			var h := _cross(p,v)
+			var radius := _norm(p)
+			var momentum := _norm(h)
 			var mu := G*(strongest+float(body.m))
-			if p.length_squared() < 1.e-12 or h.length_squared() < 1.e-12:
+			if radius<1.e-6 or momentum<1.e-6:
 				continue
-			var e := v.cross(h)/mu - p.normalized()
-			var ecc := e.length()
+			var e := _cross(v,h)
+			for k in 3:
+				e[k] = e[k]/mu - p[k]/radius
+			var ecc := _norm(e)
 			if not is_finite(ecc) or ecc >= .998:
 				continue
-			var major := e.normalized() if ecc > 1.e-5 else p.normalized()
-			var minor := h.normalized().cross(major)
-			var a := h.length_squared()/mu/(1.-ecc*ecc)
+			var major := e if ecc>1.e-5 else p
+			for k in 3:
+				major[k] /= ecc if ecc>1.e-5 else radius
+				h[k] /= momentum
+			var minor := _cross(h,major)
+			var a := momentum*momentum/mu/(1.-ecc*ecc)
 			var b := a*sqrt(1.-ecc*ecc)
-			var points := PackedVector3Array()
+			var points := PackedFloat64Array()
+			points.resize(3*193)
 			for j in 193:
 				var angle := j*TAU/192.
-				points.append(major*(a*(cos(angle)-ecc)) + minor*(b*sin(angle)))
+				var x := a*(cos(angle)-ecc)
+				var y := b*sin(angle)
+				for k in 3:
+					points[3*j+k] = major[k]*x+minor[k]*y
 			var color: Color = api.viewport_3d.body_color(body.body_id)
 			color.a = .74 if body.body_id == api.selected else .43
-			curves.append({"origin":api.bodies[source].body_id,"points_m":points,"color":color})
+			var curve := {"origin":api.bodies[source].body_id,"points_m":points,"color":color}
+			# Standalone Workbench panels may also mount on a v1-only Viewer.
+			if api.get("fp64_paths")!=true:
+				var legacy := PackedVector3Array()
+				for k in range(0,points.size(),3):
+					legacy.append(Vector3(points[k],points[k+1],points[k+2]))
+				curve.points_m=legacy
+			curves.append(curve)
 	api.viewport_3d.set_paths(PATH_ID,curves)

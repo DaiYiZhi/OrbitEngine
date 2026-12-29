@@ -167,6 +167,62 @@ void controls() {
     near(loads.state().rows[0][3],1.);
 }
 
+void selected_rows() {
+    World w({}, {ball("a",0.,1.),ball("b",10.,-3.),ball("c",12.,1.)});
+    w.schedule_many({Impulse{"b",1.,{0.,2.,0.},{}}});
+    w.advance_to(1.);
+    const auto all=w.sample({.5,1.,0.});
+    const auto part=w.sample_ranges({{1.,1,2},{0.,0,1},{.5,2,1},{1.,1,1}});
+    CHECK(part==std::vector<Row>({all[1][1],all[1][2],all[2][0],all[0][2],all[1][1]}));
+    CHECK(part[0][4]==0. && w.state().rows[1][4]==2.);
+    CHECK(w.sample_ranges({}).empty());
+    rejects([&]{w.sample_ranges({{0.,0,0}});});
+    rejects([&]{w.sample_ranges({{0.,2,2}});});
+    rejects([&]{w.sample_ranges({{1.,0,1},{2.,0,1}});});
+    rejects([&]{w.sample_ranges({{0.,1,std::numeric_limits<std::size_t>::max()}});});
+    rejects([&]{w.sample_ranges({{std::numeric_limits<double>::quiet_NaN(),0,1}});});
+    CHECK(w.time_s()==1. && w.sample({.5,1.,0.})==all);
+
+    WorldSpec spec; spec.contacts=true;
+    auto ghost=ball("no-shape",1.e7,0.);
+    ghost.radius_m=0.;
+    auto a=ball("offset",0.,2.);
+    a.shape_center_m={.5,0.,0.};
+    World shaped(spec,{ghost,a,ball("b",2.,0.)});
+    Force load;
+    load.body_id=a.id; load.duration_s=1.; load.mass_kg=Polynomial{1.,-.1,0.};
+    shaped.schedule_many({load});
+    shaped.advance_to(.5);
+    auto hits=shaped.events(0,"contact.begin");
+    CHECK(hits.size()==1 && hits[0].bodies[0]=="offset" && hits[0].bodies[1]=="b");
+    near(hits[0].time_s,.25,1.e-6);
+}
+
+void refined_sweeps() {
+    WorldSpec spec;
+    spec.contacts=true;
+    auto rotor=ball("spin",4000.,0.);
+    rotor.shape_center_m={2.,0.,0.};
+    rotor.angular_velocity_rad_s={0.,0.,1.};
+    std::vector<BodySpec> bodies{rotor,ball("first",0.,0.),ball("second",0.,0.),
+                                 ball("shot",-150.,500.),ball("plate",2.,0.)};
+    for (int i=0;i<30;++i) bodies.push_back(ball("far"+std::to_string(i),10000.+i*8.,0.));
+    World w(spec,bodies);
+    w.advance_to(.2);
+    w.advance_to(.4);
+    auto hits=w.events(0,"contact.begin");
+    CHECK(hits.size()==4 && hits[0].time_s==0.);
+    near(hits[1].time_s,.298,1.e-6);
+    near(hits[2].time_s,.298,1.e-6);
+    near(hits[3].time_s,.302,1.e-6);
+    w.schedule_many({Impulse{"second",.4,{-2.,0.,0.},{}},Impulse{"second",1.4,{4.,0.,0.},{}}});
+    w.advance_to(1.4);
+    w.advance_to(2.);
+    hits=w.events(0,"contact.begin");
+    CHECK(hits.size()==5);
+    near(hits.back().time_s,1.9,1.e-6);
+}
+
 void simultaneous() {
     WorldSpec spec;
     spec.contacts=true;
@@ -195,5 +251,7 @@ int main(int argc,char** argv) {
     programs();
     controls();
     rollback();
+    selected_rows();
+    refined_sweeps();
     simultaneous();
 }

@@ -76,8 +76,9 @@ void systems(GravityBackend backend) {
     }
 }
 
-void tiny_source() {
-    auto config=direct(3);
+void tiny_source(GravityBackend backend) {
+    auto config=direct(backend==GravityBackend::Direct?3:1);
+    config.gravity_backend=backend;
     config.ias15_step=Ias15Step::Global;
     // No other gravitational sources. A dropped 1e-15 kg particle would
     // erase the entire signal. Other tracers cross both AVX and tail paths.
@@ -94,6 +95,40 @@ void tiny_source() {
     const auto coast=w.state();
     w.advance_to(.6);
     check(coast.rows[0][3]==w.state().rows[0][3],"Removed source retained in the force queue");
+    Force thrust;
+    thrust.body_id="t9";
+    thrust.start_s=.6;
+    thrust.duration_s=.2;
+    thrust.acceleration=true;
+    thrust.vector={0.,1.,0.};
+    w.schedule_many({thrust});
+    w.advance_to(.8);
+    check(std::abs(w.state().rows.back()[4]-.2)<1e-13,"No-source optimization dropped a force");
+}
+
+void mixed_inputs(GravityBackend backend) {
+    WorldSpec spec;
+    spec.gravity_backend=backend;
+    const std::vector<BodySpec> objects{
+        body("a",0.,{500.,10.,0.},{0.,4.,0.}),body("source",1e13,{}),
+        body("b",0.,{500.,10.,0.},{0.,4.,0.}),body("small",1.e7,{200.,0.,0.})};
+    World ref({},objects), accelerated(spec,objects);
+    Force f;
+    f.body_id="a"; f.reference_body_id="small"; f.frame=Frame::RTN;
+    f.vector={.2,.1,0.}; f.duration_s=1.;
+    for (auto* w:{&ref,&accelerated}) {
+        w->schedule_many({f,Impulse{"b",.25,{0.,0.,1.},{}}});
+        w->advance_to(.25);
+    }
+    compare(ref.state(),accelerated.state(),false);
+    check(accelerated.sample_ranges({{.25,2,1}})[0][5]==0.,"Wrong impulse left limit");
+    auto copy=World::fork(accelerated.checkpoint());
+    for (auto* w:{&ref,&accelerated,&copy}) {
+        w->spawn_many({body("late",2.e14,{-400.,0.,0.})});
+        w->advance_to(.8);
+    }
+    compare(ref.state(),accelerated.state(),false);
+    compare(accelerated.state(),copy.state(),true);
 }
 
 void force_and_rollback() {
@@ -164,10 +199,13 @@ int main(int argc,char** argv) {
                 throw;
             }
             systems(gpu.gravity_backend);
+            tiny_source(gpu.gravity_backend);
+            mixed_inputs(gpu.gravity_backend);
         } else {
             check(argc==1,"Unexpected argument");
             settings();
-            tiny_source();
+            tiny_source(GravityBackend::Direct);
+            mixed_inputs(GravityBackend::Direct);
             systems(GravityBackend::Direct);
             force_and_rollback();
         }
