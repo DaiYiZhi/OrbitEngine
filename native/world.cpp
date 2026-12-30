@@ -19,6 +19,7 @@ using detail::Interval;
 using detail::Touching;
 using detail::Slots;
 using Generations = std::unordered_map<std::string,std::uint64_t>;
+struct NeedsControlGrid {};
 constexpr std::size_t max_rows = 262144;
 std::atomic<std::uint64_t> next_world{1};
 
@@ -285,17 +286,23 @@ struct World::Impl {
         const auto& p=active();
         const auto width=p.layout.bodies.size();
         if (!jolt || width<2 || width==p.layout.rails) return;
-        if (p.layout.rails && (query || stop-begin>10.) && overlaps.empty() &&
-            p.kernel->rail_clearance(p.layout.bodies,p.layout.geometry.included())) return;
         const auto& all=p.layout.geometry.shapes();
         if (all.slots.size()<2) return;
+        // A short, wide sweep can cost more than a long, narrow one. Estimate
+        // a lower bound on packed rows from accepted steps and 1 s chords.
+        const double segments=std::max<double>(grid.size(),std::ceil(stop-begin));
+        const bool fleet=p.layout.rails && all.slots.size()>=128 &&
+                         segments*all.slots.size()>=512.;
+        // Preserve the cheaper, mask-free proof for long clear coasts.
+        if (p.layout.rails && (query || stop-begin>10.) && overlaps.empty() &&
+            p.kernel->separated(p.layout.bodies,p.layout.geometry.included())) return;
         grid.push_back(begin);
         const auto orbit_knots=grid.size();
         p.layout.geometry.add_edges(begin,stop,grid,&angular);
-        // Amortize the broad phase only for large, rotation-refined grids.
-        // Every retained candidate still uses the exact original time knots.
+        // Keep the original grid (including edges of excluded shapes) and
+        // translation anchor. Failure or a dense cluster retains all shapes.
         std::optional<detail::SweepSet> subset;
-        if (all.slots.size()>=16 && grid.size()>=orbit_knots+8) {
+        if (fleet || (all.slots.size()>=16 && grid.size()>=orbit_knots+8)) {
             const auto mask=p.kernel->sweep_candidates(p.layout.bodies,p.layout.geometry.included());
             if (!mask.empty()) {
                 subset=all.select(mask);
@@ -303,10 +310,9 @@ struct World::Impl {
                     overlaps.clear();
                     return;
                 }
+                if (subset->slots.size()==all.slots.size()) subset.reset();
             }
         }
-        const auto& selected=subset ? *subset : all;
-        const auto& slots=selected.slots;
         const auto from=std::upper_bound(p.schedule.edges.begin(),p.schedule.edges.end(),begin);
         const auto to=std::lower_bound(from,p.schedule.edges.end(),stop);
         grid.insert(grid.end(),from,to);
@@ -329,14 +335,33 @@ struct World::Impl {
         }
         std::sort(grid.begin(),grid.end());
         grid.erase(std::unique(grid.begin(),grid.end()),grid.end());
-        const auto stride=std::max<std::size_t>(1,max_rows/slots.size()-1);
-        for (std::size_t first=0;first+1<grid.size();first+=stride) {
-            const std::vector<double> times(grid.begin()+first,
-                    grid.begin()+std::min(first+stride+1,grid.size()));
-            auto hits=p.layout.geometry.sweep(*jolt,selected,times,p.kernel->sample(times,&slots),
-                                              p.interval.masses(times,slots),overlaps,&angular);
-            events.insert(events.end(),std::make_move_iterator(hits.begin()),
-                          std::make_move_iterator(hits.end()));
+        const auto query_grid=[&](const detail::SweepSet& selected) {
+            const auto& slots=selected.slots;
+            const auto stride=std::max<std::size_t>(1,max_rows/slots.size()-1);
+            for (std::size_t first=0;first+1<grid.size();first+=stride) {
+                const std::vector<double> times(grid.begin()+first,
+                        grid.begin()+std::min(first+stride+1,grid.size()));
+                auto hits=p.layout.geometry.sweep(*jolt,selected,times,p.kernel->sample(times,&slots),
+                                                  p.interval.masses(times,slots),overlaps,&angular);
+                events.insert(events.end(),std::make_move_iterator(hits.begin()),
+                              std::make_move_iterator(hits.end()));
+            }
+        };
+        const auto prefix=events.size();
+        query_grid(subset ? *subset : all);
+        // Removing distant shapes can change Jolt's choice of sweep axis.
+        // For multiple starts in one chord retain its original traversal
+        // order. Nothing has been published and Jolt queries are stateless.
+        if (fleet && subset && events.size()>prefix+1) {
+            for (size_t i=prefix+1;i<events.size();++i) {
+                const auto prev=std::upper_bound(grid.begin(),grid.end(),events[i-1].time_s);
+                if (prev==grid.end() || events[i].time_s<=*prev) {
+                    events.resize(prefix);
+                    overlaps=touching;
+                    query_grid(all);
+                    break;
+                }
+            }
         }
     }
 
@@ -404,7 +429,8 @@ struct World::Impl {
 
     Progress advance(double target, const Accept* accept=nullptr,
                      const std::vector<std::string>& renew={},const std::vector<Input>& inputs={},
-                     bool single=false,bool orbit_only=false) {
+                      bool single=false,bool orbit_only=false,
+                      double first_idle=std::numeric_limits<double>::infinity()) {
         auto& p=active();
         require(inputs.empty() || !renew.empty(),"Inputs require an owning control source");
         const auto limit=spec.mode==Mode::Rail ? p.kernel->rail_end() :
@@ -449,6 +475,14 @@ struct World::Impl {
                 const double stop=p.kernel->time_s();
                 if (stop<requested) angular.truncate(stop);
                 if (orbit_only) overlaps.clear();
+                else if (stop>first_idle && jolt && p.layout.geometry.shapes().slots.size()>=2) {
+                    // A longer chord can miss a curved encounter that the old
+                    // control knots exposed. On uncertainty roll back BEFORE
+                    // any receipt, then let the host retry the original grid.
+                    if (!overlaps.empty() ||
+                        !p.kernel->separated(p.layout.bodies,p.layout.geometry.included()))
+                        throw NeedsControlGrid{};
+                }
                 else sweep(begin,stop,std::move(grid),overlaps,staged,angular);
                 if (stop==p.interval.stop) {
                     auto next=p.at(p.schedule,stop);
@@ -583,6 +617,15 @@ double World::coverage_end() const { return impl_->active().kernel->rail_end(); 
 Progress World::control_window(double until,const std::vector<std::string>& renew,
                                const std::vector<Input>& inputs,const Impl::Accept& accept,bool orbit_only) {
     return impl_->advance(until,&accept,renew,inputs,false,orbit_only);
+}
+
+std::optional<Progress> World::try_coast_window(double until,double first_idle,
+        const std::vector<std::string>& renew,const std::vector<Input>& inputs,const Impl::Accept& accept) {
+    try {
+        return impl_->advance(until,&accept,renew,inputs,false,false,first_idle);
+    } catch (const NeedsControlGrid&) {
+        return std::nullopt;
+    }
 }
 
 Progress World::step_ticks(std::uint64_t count) {

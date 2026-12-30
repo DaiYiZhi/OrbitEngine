@@ -614,8 +614,8 @@ std::vector<double> Kernel::advance(double target,const RotationWindow* rotation
     return ends;
 }
 
-bool Kernel::rail_clearance(const std::vector<BodySpec>& bodies,const std::vector<bool>& included) const {
-    if (!impl_->pending || impl_->pending->steps.empty() || !impl_->rail.source ||
+bool Kernel::separated(const std::vector<BodySpec>& bodies,const std::vector<bool>& included) const {
+    if (!impl_->pending || impl_->pending->steps.empty() ||
         impl_->rail.bodies.size()+impl_->sim->N!=bodies.size()) return false;
     if (!included.empty() && included.size()!=bodies.size()) return false;
     return screen_contacts(impl_->rail,impl_->pending->steps,bodies,included,impl_->workers.get(),
@@ -628,7 +628,7 @@ std::vector<unsigned char> Kernel::sweep_candidates(const std::vector<BodySpec>&
         impl_->rail.bodies.size()+impl_->sim->N!=bodies.size() ||
         (!included.empty() && included.size()!=bodies.size())) return {};
     std::vector<unsigned char> keep(bodies.size());
-    if (!screen_contacts(impl_->rail,impl_->pending->steps,bodies,included,nullptr,
+    if (!screen_contacts(impl_->rail,impl_->pending->steps,bodies,included,impl_->workers.get(),
                          impl_->particle_for_slot,&keep)) return {};
     return keep;
 }

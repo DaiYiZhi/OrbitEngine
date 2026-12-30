@@ -46,7 +46,7 @@ public:
     // Before commit, sample() exposes the pending window for contact review.
     // Rollback restores both the saved solver and the previous accepted window.
     std::vector<double> advance(double target, const RotationWindow* rotation = nullptr,bool retain=true);
-    bool rail_clearance(const std::vector<BodySpec>& bodies,const std::vector<bool>& included) const;
+    bool separated(const std::vector<BodySpec>& bodies,const std::vector<bool>& included) const;
     // Returns an empty mask if every shape must be sent to Jolt.
     std::vector<unsigned char> sweep_candidates(const std::vector<BodySpec>& bodies,
                                                 const std::vector<bool>& included) const;

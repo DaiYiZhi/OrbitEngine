@@ -124,6 +124,10 @@ A controller can export `extern "C" ORBIT_MOD_EXPORT bool orbit_mod_passive_v1(c
 
 Use `Host::fork` and `advance_to` when you need exact controller state and callback counts. `fork_forecast` can omit proven passive controllers. `coast_to` can skip empty receipts while still delivering real events. For display sampling and contact policies, see [application forecasts](application-mods.md#forecast-branches).
 
+Mixed coasts can also use the optional C export `extern "C" ORBIT_MOD_EXPORT bool orbit_mod_independent_coast_v1()`. This is a constant capability queried at load time. Opt in only if your active controller tolerates longer receipt windows and fewer empty callbacks from other controllers, and if your idle controller can sleep until a command without requiring an event to wake it partway through a window. Use event times or the controller's own period for physical decisions. Omit the export if callback frequency affects your output.
+
+All controllers in a mixed graph must provide both queries and opt in. Otherwise the host retains the original mixed schedule. During `coast_to` and `coast_orbit_to`, only passive instances without outstanding output may skip their empty control ticks. Active clocks still constrain the window. Every committed mixed window delivers its ordered receipts, so counters reflect the actual calls. With contacts enabled, if separation cannot be certified across a skipped boundary, the host rolls back the tentative window before receipts and retries with the original mixed schedule. `advance_to` and `step_ticks` always keep full scheduling. The v1 function table and saved state layout are unchanged.
+
 ## Inspect a package
 
 Run these from the SDK root. Include each dependency once. Paths starting with a hyphen can follow `--`.

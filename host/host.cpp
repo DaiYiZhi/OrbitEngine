@@ -2,6 +2,7 @@
 #include "loader.hpp"
 
 #include <algorithm>
+#include <bitset>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -243,8 +244,25 @@ struct Host::Impl {
                                const Handle& h,const std::vector<double>& args,View& state);
 
     enum class WindowMode { Control, Coast, Revoke, Disable };
-    Progress window(double target,WindowMode mode=WindowMode::Control,Instance* owner=nullptr,bool orbit_only=false) {
+    struct RetryControlGrid {};
+    Progress window(double target,WindowMode mode=WindowMode::Control,Instance* owner=nullptr,
+                    bool orbit_only=false,bool allow_mixed=true) {
         const auto now=world.time_s();
+        std::bitset<64> idle; // Host::load bounds the graph at 64 instances.
+        double first_idle=std::numeric_limits<double>::infinity();
+        if (mode==WindowMode::Coast) {
+            for (std::size_t i=0;i<instances.size();++i) {
+                const auto& m=*instances[i];
+                idle[i]=m.clock.scheduled_until<=now && m.package.passive && m.package.passive(m.self());
+                allow_mixed &= m.package.independent_coast;
+            }
+            if (idle.count()!=instances.size()) {
+                // Mixed windows still deliver every receipt to the whole graph.
+                // A legacy or receipt-sensitive controller keeps all clocks.
+                mode=WindowMode::Control;
+                if (!allow_mixed) idle.reset();
+            }
+        }
         std::vector<Bytes> next_image(instances.size());
         auto sequence=receipt_sequence;
         std::vector<Clock> clocks;
@@ -267,6 +285,11 @@ struct Host::Impl {
                     continue;
                 }
                 auto& clock=clocks[i];
+                if (idle[i]) {
+                    if (clock.next<=now) clock.advance(now,m.package.period_s);
+                    first_idle=std::min(first_idle,clock.next);
+                    continue;
+                }
                 if (clock.next<=now) {
                     if (!shared) shared.emplace(world,ratings);
                     clock.advance(now,m.package.period_s);
@@ -281,7 +304,7 @@ struct Host::Impl {
             }
             // Plugin changes remain private until Jolt and all receipts
             // succeed. World commits exactly one window or rolls it back.
-            auto result=world.control_window(target,renew,inputs,[&](double time,const std::vector<Event>& events) {
+            const auto accept=[&](double time,const std::vector<Event>& events) {
                 // Passive controllers do not need empty control ticks. Real
                 // events (including the checkpoint prefix) are still delivered
                 // transactionally before the external reader can discard them.
@@ -299,12 +322,21 @@ struct Host::Impl {
                     // any participant's clock, physics or event stream.
                     next_image[i]=m->save();
                 }
-            },orbit_only);
+            };
+            Progress result;
+            if (!orbit_only && target>first_idle && world.contacts_enabled()) {
+                const auto attempt=world.try_coast_window(target,first_idle,renew,inputs,accept);
+                if (!attempt) throw RetryControlGrid{};
+                result=*attempt;
+            } else result=world.control_window(target,renew,inputs,accept,orbit_only);
             cursor=result.last_sequence;
             receipt_sequence=sequence;
             inherited.clear();
             for (std::size_t i=0;i<instances.size();++i) {
-                if (mode==WindowMode::Coast) clocks[i].restart(result.time_s);
+                // A partial request or an input boundary before an idle
+                // deadline must not move that deadline into the future.
+                if (idle[i] && (mode==WindowMode::Coast || clocks[i].next<result.time_s))
+                    clocks[i].restart(result.time_s);
                 instances[i]->clock=clocks[i];
                 if (delivered) instances[i]->accepted.swap(next_image[i]);
             }
@@ -598,8 +630,15 @@ Progress Host::coast(double target,bool orbit_only) {
     target=std::min(target,impl_->world.coverage_end());
     if ((!orbit_only && impl_->instances.empty()) || target==time_s()) return impl_->world.advance_to(target);
     Progress result;
+    bool allow_mixed=true;
     while (time_s()<target) {
-        result=impl_->window(target,passive()?Impl::WindowMode::Coast:Impl::WindowMode::Control,nullptr,orbit_only);
+        try {
+            result=impl_->window(target,Impl::WindowMode::Coast,nullptr,orbit_only,allow_mixed);
+        } catch (const Impl::RetryControlGrid&) {
+            // Both transactions have rolled back. Avoid repeated speculation
+            // in a cluster for the rest of this call.
+            allow_mixed=false;
+        }
     }
     return result;
 }

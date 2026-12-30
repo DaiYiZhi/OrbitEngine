@@ -213,6 +213,11 @@ private:
                             const std::vector<Input>& inputs,
                             const std::function<void(double,const std::vector<Event>&)>& accept,
                             bool orbit_only);
+    // A coalesced control window may cross an idle clock only if the
+    // entire swept interval is clear. No receipt on a declined attempt.
+    std::optional<Progress> try_coast_window(double until, double first_idle,
+                            const std::vector<std::string>& renew, const std::vector<Input>& inputs,
+                            const std::function<void(double,const std::vector<Event>&)>& accept);
     double coverage_end() const;
     struct Impl;
     std::unique_ptr<Impl> impl_;

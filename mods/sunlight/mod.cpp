@@ -68,3 +68,5 @@ extern "C" ORBIT_MOD_EXPORT bool orbit_mod_passive_v1(const void* instance) {
     const auto& controls=static_cast<const example::Instance<Sunlight>*>(instance)->controllers;
     return std::none_of(controls.begin(),controls.end(),[](const auto& pair){return pair.second.enabled;});
 }
+
+extern "C" ORBIT_MOD_EXPORT bool orbit_mod_independent_coast_v1() { return true; }

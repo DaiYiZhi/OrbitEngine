@@ -10,9 +10,8 @@
 namespace orbit::detail {
 // A twice-differentiable curve stays within max|a| * h²/8 of its
 // chord. Each work item covers all participants at one accepted step.
-// Without a mask require unanimous separation (long Rail windows). With a
-// mask retain BOTH endpoints of every unresolved pair. Failure in either mode
-// requires the original complete Jolt sweep. Mask construction is serial.
+// Without a mask require unanimous separation. Otherwise keep BOTH endpoints
+// of unresolved pairs across all steps. A failed proof invalidates all masks.
 inline bool screen_contacts(const RailData& rail,const std::vector<TrajectoryStep>& steps,
                             const std::vector<BodySpec>& bodies,const std::vector<bool>& included,
                             RailWorkers* workers,const std::vector<unsigned>& order,
@@ -52,7 +51,7 @@ inline bool screen_contacts(const RailData& rail,const std::vector<TrajectorySte
     const double duration=steps.back().end-begin;
     const double divisions=std::ceil(duration);
     if (!(divisions>=1. && divisions<=1'000'000.)) return false;
-    const auto evaluate=[&](unsigned rank,unsigned lanes) {
+    const auto evaluate=[&](unsigned rank,unsigned lanes,std::vector<unsigned char>* mask) {
         std::vector<Chord> spans;
         spans.reserve(bodies.size());
         std::vector<double> acceleration(count),padding(count);
@@ -138,7 +137,7 @@ inline bool screen_contacts(const RailData& rail,const std::vector<TrajectorySte
                     }
                     if (!append(i,first,last,1.e-11*magnitude,length(curvature))) return false;
                 }
-                if (keep) {
+                if (mask) {
                     // Remove common drift when sorting convoys. The actual
                     // pair check below still uses the original SI endpoints.
                     if (spans.empty()) { t=end; continue; }
@@ -179,7 +178,7 @@ inline bool screen_contacts(const RailData& rail,const std::vector<TrajectorySte
                 for (size_t i=0;i<spans.size();++i) {
                     const auto& a=spans[i];
                     for (size_t j=i+1;j<spans.size() && spans[j].low<=a.high;++j) {
-                        if (keep && !remaining--) return false; // dense cluster, bound the pre-pass
+                        if (mask && !remaining--) return false; // dense cluster, bound the pre-pass
                         const auto& b=spans[j];
                         if (a.slot<fixed && b.slot<fixed) continue;
                         if (b.low_y>a.high_y || a.low_y>b.high_y || b.low_z>a.high_z || a.low_z>b.high_z) continue;
@@ -195,12 +194,13 @@ inline bool screen_contacts(const RailData& rail,const std::vector<TrajectorySte
                         const double radius=a.radius+b.radius;
                         const double width=radius+factor*(a.acceleration+b.acceleration);
                         const double squared=dot(p,p);
+                        if (!std::isfinite(squared) || !std::isfinite(width)) return false;
                         if (squared>width*width) continue;
-                        if (keep) {
-                            (*keep)[a.slot]=(*keep)[b.slot]=1;
+                        if (!fixed || a.slot<fixed || b.slot<fixed) {
+                            if (!mask) return false;
+                            (*mask)[a.slot]=(*mask)[b.slot]=1;
                             continue;
                         }
-                        if (a.slot<fixed || b.slot<fixed) return false;
                         // Nearby co-orbiting ships share the same polynomial time
                         // basis. Bound their relative curvature before falling back.
                         const auto& x=step.rows[a.slot-fixed];
@@ -218,8 +218,6 @@ inline bool screen_contacts(const RailData& rail,const std::vector<TrajectorySte
                         // The coarse chord is ambiguous. Subdivide this pair at
                         // actual Jolt grid knots, never at a new sample that could
                         // change the sweep being certified. Only prove separation.
-                        // A remaining candidate goes through the unmodified Jolt
-                        // path with all participants and the original time grid.
                         auto between=[](const Vec& a,const Vec& b) {
                             return Vec{a[0]-b[0],a[1]-b[1],a[2]-b[2]};
                         };
@@ -242,7 +240,10 @@ inline bool screen_contacts(const RailData& rail,const std::vector<TrajectorySte
                             Vec r{x[0]-y[0],x[1]-y[1],x[2]-y[2]};
                             return self(self,lo,mid,left,r,depth-1) && self(self,mid,hi,r,right,depth-1);
                         };
-                        if (!clear(clear,t,end,between(a.first,b.first),between(a.last,b.last),12)) return false;
+                        if (!clear(clear,t,end,between(a.first,b.first),between(a.last,b.last),12)) {
+                            if (!mask) return false;
+                            (*mask)[a.slot]=(*mask)[b.slot]=1;
+                        }
                     }
                 }
                 t=end;
@@ -250,16 +251,26 @@ inline bool screen_contacts(const RailData& rail,const std::vector<TrajectorySte
         }
         return true;
     };
-    if (keep || !workers || steps.size()<2) return evaluate(0,1);
+    if (!workers || steps.size()<2) return evaluate(0,1,keep);
+    // A step can mark any shape, including the same shape as another step.
+    // Each worker owns its bytes until the barrier. Never publish a partial set.
+    std::vector<std::vector<unsigned char>> local;
+    if (keep) local.resize(std::min<std::size_t>(workers->size(),steps.size()));
     std::atomic<bool> clear{true};
     workers->run([&](unsigned rank) noexcept {
+        if (rank>=steps.size()) return;
         try {
-            if (!evaluate(rank,workers->size())) clear.store(false,std::memory_order_relaxed);
+            if (keep) local[rank].resize(bodies.size());
+            if (!evaluate(rank,workers->size(),keep ? &local[rank] : nullptr))
+                clear.store(false,std::memory_order_relaxed);
         } catch (...) {
             // No broad-phase result means a normal Jolt query, never a miss.
             clear.store(false,std::memory_order_relaxed);
         }
     });
-    return clear.load(std::memory_order_relaxed);
+    if (!clear.load(std::memory_order_relaxed)) return false;
+    for (const auto& lane:local)
+        for (size_t k=0;k<lane.size();++k) (*keep)[k]|=lane[k];
+    return true;
 }
 } // namespace orbit::detail

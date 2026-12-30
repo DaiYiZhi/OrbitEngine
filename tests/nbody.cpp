@@ -231,6 +231,62 @@ struct RailFixture {
     ~RailFixture() { std::remove(path.c_str()); }
 };
 
+// Same solver and time grid. With radius-zero distractors the small roster
+// always takes the full Jolt path. Enable their shapes to exercise screening.
+void rail_fleet(WorldSpec spec) {
+    spec.contacts=true;
+    spec.softening_m=10.;
+    std::vector<BodySpec> roster;
+    const auto add=[&](const char* id,double x,double y,double vx) {
+        auto b=body(id,0.,{x,y,0.},{vx,0.,0.});
+        b.radius_m=.5;
+        roster.push_back(b);
+    };
+    add("anchor",2000.,5000.,0.);
+    roster.front().shape_center_m={1.,0.,0.};
+    add("a",0.,10000.,0.);
+    add("b",.8,10000.,0.);
+    add("shot",-500.,30000.,1000.);
+    add("plate",0.,30000.,0.);
+    add("second",-500.,60000.,1000.);
+    add("wall",0.,60000.,0.);
+    add("surface",130.,15.,0.);
+    roster.back().position_m[2]=.5;
+    const auto first=roster.size();
+    while (roster.size()<512) {
+        auto far=body("far",0.,{10000.+100.*roster.size(),80000.,0.},{});
+        far.id+=std::to_string(roster.size());
+        roster.push_back(far);
+    }
+    const auto run=[&](World& w) {
+        w.schedule_many({Impulse{"b",.75,{8.,0.,0.},{}},Impulse{"b",1.25,{-16.,0.,0.},{}}});
+        w.advance_to(.25);
+        w.advance_to(.75);
+        w.advance_to(1.25);
+        w.advance_to(3.);
+        return w.events(0,"contact.begin");
+    };
+    World reference(spec,roster);
+    const auto expected=run(reference);
+    check(expected.size()==5 && expected.front().time_s==0. &&
+          expected[1].time_s<.5 && expected[2].time_s<.5 && expected[3].time_s>1.7 &&
+          expected[4].time_s>2.,"Incomplete full Rail sweep");
+    for (std::size_t i=first;i<roster.size();++i) roster[i].radius_m=.5;
+    for (const auto lanes:{1u,4u}) {
+        spec.gravity_threads=lanes;
+        World fleet(spec,roster);
+        const auto actual=run(fleet);
+        check(actual.size()==expected.size() && fleet.state().rows==reference.state().rows,
+              "Changed Rail sweep count or propagation");
+        for (std::size_t i=0;i<actual.size();++i) {
+            const auto& a=actual[i];
+            const auto& b=expected[i];
+            check(a.sequence==b.sequence && a.time_s==b.time_s && a.bodies==b.bodies && a.shapes==b.shapes,
+                  "Changed Rail contact identity, time or order");
+        }
+    }
+}
+
 void rail() {
     const RailFixture si("m"), km("km"), cm("cm"), unknown("ft");
     WorldSpec spec;
@@ -238,6 +294,7 @@ void rail() {
     spec.rail_path = si.path;
     spec.rail_sha256 = "4e8bc7c704a607371be3e9a6189e0f5f6a0ac99d4ac8259e2e977a413a51d6bb";
     World pure(spec);
+    rail_fleet(spec);
     {
         // Exercise the shortened last knot and a surface hit. The only
         // difference between the worlds is the distant shapes' radii.

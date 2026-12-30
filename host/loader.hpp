@@ -14,6 +14,7 @@ namespace orbit::host_detail {
 // Copies share the library handle but never an instance.
 struct Plugin : ControllerInfo {
     bool (*passive)(const void*) = nullptr;
+    bool independent_coast = false;
 
     const OrbitModApi& api() const { return *table_; }
 

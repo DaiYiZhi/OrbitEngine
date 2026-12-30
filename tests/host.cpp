@@ -225,6 +225,93 @@ void passive_coast(const std::filesystem::path& root) {
     h.step_ticks();
     near(h.state().rows[0][4],.010);
 }
+
+void mixed_coast(const std::filesystem::path& root) {
+    Host h({}, {probe()});
+    h.load({root/"sunlight",root/"attitude"});
+    enable(h,"sunlight");
+    auto exact=Host::fork(h.checkpoint());
+    auto no_contact=Host::fork(h.checkpoint());
+    exact.advance_to(1.);
+    h.coast_to(1.);
+    no_contact.coast_orbit_to(1.);
+    const auto counts=[](Host& w,const char* id) {
+        return w.command(id,"status",w.handle("ship"));
+    };
+    CHECK(counts(exact,"attitude")==std::vector<double>({0.,20.,20.}));
+    for (auto* w:{&h,&no_contact}) {
+        CHECK(counts(*w,"sunlight")==std::vector<double>({1.,1.,1.}));
+        CHECK(counts(*w,"attitude")==std::vector<double>({0.,0.,1.}));
+        near(w->state().rows[0][4],exact.state().rows[0][4],1.e-13);
+        CHECK(w->events().size()==2 && w->events()[1].time_s==1.);
+    }
+    // Force renewal stays on its original clock even when an input
+    // boundary interrupts the coast. An idle controller receives the jump.
+    h.schedule_many({"app","course"},{Impulse{"ship",1.25,{.1,0.,0.},999.}});
+    h.coast_to(1.5);
+    CHECK(counts(h,"sunlight")[1]==2. && h.events(0,"impulse").size()==1);
+    CHECK(counts(h,"attitude")==std::vector<double>({0.,0.,3.}));
+    auto copy=Host::fork(h.checkpoint());
+    h.coast_to(2.);
+    copy.coast_to(2.);
+    CHECK(h.state().rows==copy.state().rows && counts(h,"sunlight")[1]==2.);
+    CHECK(h.events(0,"force.end").size()==2 && h.state().mass_kg[0]==999.);
+    enable(h,"attitude");
+    h.coast_to(2.125);
+    CHECK(counts(h,"attitude")[1]==3. && h.state().angular_velocity_rad_s[0][2]>0.);
+    h.command("attitude","stop",h.handle("ship"));
+    CHECK(h.events(0,"input.revoked").size()==1);
+    h.coast_to(3.);
+    CHECK(counts(h,"attitude")[1]==3. && counts(h,"sunlight")[1]==3.);
+    h.step_ticks(2);
+    CHECK(counts(h,"attitude")[1]==5. && counts(h,"sunlight")[1]==4.);
+
+    // An intermediate request may not shift a still-pending 50 ms clock.
+    Host partial({}, {probe()});
+    partial.load({root/"sunlight",root/"attitude"});
+    enable(partial,"sunlight");
+    partial.coast_to(.025);
+    partial.advance_to(.05);
+    CHECK(counts(partial,"attitude")[1]==0.);
+    partial.advance_to(.075);
+    CHECK(counts(partial,"attitude")[1]==1.);
+}
+
+void mixed_contact(const std::filesystem::path& root) {
+    auto ship=probe();
+    ship.radius_m=.5;
+    auto other=ship;
+    other.id="target";
+    other.position_m[0]=5.;
+    other.velocity_m_s[0]=-10.;
+    WorldSpec spec;
+    spec.contacts=true;
+    for (bool fail:{false,true}) {
+        if (fail) spec.jolt_executable="/proc/self/exe";
+        Host h(spec,{ship,other});
+        h.load({root/"sunlight",root/"attitude"});
+        enable(h,"sunlight");
+        auto before=h.state();
+        // The longer trial is ambiguous. Restore first, then check the
+        // original 50 ms knots with real Jolt or a truncated reply.
+        if (fail) {
+            rejects([&]{h.coast_to(1.);});
+            CHECK(h.time_s()==0. && h.state().rows==before.rows && h.events().empty());
+            CHECK(h.command("sunlight","status",h.handle("ship"))==std::vector<double>({1.,0.,0.}));
+            continue;
+        }
+        auto reference=Host::fork(h.checkpoint());
+        reference.advance_to(1.);
+        h.coast_to(1.);
+        const auto a=h.events(), b=reference.events();
+        CHECK(a.size()==3 && a.size()==b.size() && h.state().rows==reference.state().rows);
+        CHECK(a[1].kind=="contact.begin" && a[1].time_s>.39 && a[1].time_s<.41);
+        for (std::size_t i=0;i<a.size();++i)
+            CHECK(a[i].sequence==b[i].sequence && a[i].bodies==b[i].bodies && a[i].kind==b[i].kind &&
+                  a[i].time_s==b[i].time_s && a[i].channel==b[i].channel);
+        CHECK(h.command("sunlight","status",h.handle("ship"))==std::vector<double>({1.,1.,20.}));
+    }
+}
 void rated_control(const std::filesystem::path& root) {
     Host host({}, {probe()});
     host.load({root/"attitude"});
@@ -383,6 +470,8 @@ int main(int argc,char** argv) {
     authorization(argv[1]);
     rated_control(argv[1]);
     passive_coast(argv[1]);
+    mixed_coast(argv[1]);
+    mixed_contact(argv[1]);
     dense_samples(argv[1]);
     optional_contacts(argv[1]);
     idle_receipts(argv[1]);

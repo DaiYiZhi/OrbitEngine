@@ -471,14 +471,23 @@ std::vector<Plugin> load_packages(const std::vector<std::filesystem::path>& dirs
     for (auto& package : packages) {
         package.plugin.table_ = bind(package);
         const auto library=share_library(package);
+        // A passive flag alone says nothing about an active controller's
+        // dependence on the frequency of other instances' commit receipts.
+        bool (*independent)()=nullptr;
 #ifdef _WIN32
         auto idle=::GetProcAddress(library->handle,"orbit_mod_passive_v1");
         static_assert(sizeof(idle)==sizeof(package.plugin.passive));
         if (idle) std::memcpy(&package.plugin.passive,&idle,sizeof(idle));
+        auto coast=::GetProcAddress(library->handle,"orbit_mod_independent_coast_v1");
+        static_assert(sizeof(coast)==sizeof(independent));
+        if (coast) std::memcpy(&independent,&coast,sizeof(coast));
 #else
         package.plugin.passive=reinterpret_cast<bool(*)(const void*)>(
             ::dlsym(library->handle,"orbit_mod_passive_v1"));
+        independent=reinterpret_cast<bool(*)()>(
+            ::dlsym(library->handle,"orbit_mod_independent_coast_v1"));
 #endif
+        package.plugin.independent_coast=package.plugin.passive && independent && independent();
         result.push_back(std::move(package.plugin));
     }
     return result;
