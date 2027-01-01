@@ -1,7 +1,11 @@
 #include "mission.hpp"
 #include "burn_interval.hpp"
 #include "relative.hpp"
+#include "review_queue.hpp"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -15,9 +19,51 @@ template<class F> void rejects(F fn) {
     try { fn(); } catch (const std::invalid_argument&) { return; }
     throw std::runtime_error("Invalid transfer was accepted");
 }
+
+void review_order() {
+    using namespace std::chrono_literals;
+    const auto coordinator=std::this_thread::get_id();
+    std::promise<void> refill;
+    auto signal=refill.get_future();
+    std::vector<int> order;
+    std::atomic<bool> overtook{false};
+    auto result=[&](int i) {
+        if (std::this_thread::get_id()==coordinator) throw std::runtime_error("Review on caller");
+        return [&,i]{
+            if (std::this_thread::get_id()!=coordinator) throw std::runtime_error("Publish on worker");
+            order.push_back(i);
+        };
+    };
+    detail::ReviewQueue pool(2);
+    // Worker two must be able to start a third job while rank zero waits.
+    pool.submit([&]{overtook=signal.wait_for(3s)==std::future_status::ready; return result(0);});
+    pool.submit([&]{return result(1);});
+    if (pool.take(3)) throw std::runtime_error("Blocked behind earlier candidate");
+    pool.submit([&]{refill.set_value(); return result(2);});
+    while (auto ready=pool.take(0)) {
+        if (ready->error) std::rethrow_exception(ready->error);
+        ready->publish();
+    }
+    if (!overtook || order!=std::vector<int>{0,1,2})
+        throw std::runtime_error("Incorrect ordered publication");
+
+    pool.submit([]()->Publish{throw std::invalid_argument("bad trial");});
+    auto failed=pool.take(0);
+    if (!failed || !failed->error) throw std::runtime_error("Missing rejection");
+    rejects([&]{std::rethrow_exception(failed->error);});
+    pool.submit([]()->Publish{throw std::runtime_error("deadline");});
+    auto fatal=pool.take(0);
+    if (!fatal || !fatal->error) throw std::runtime_error("Missing deadline");
+    try {
+        std::rethrow_exception(fatal->error);
+    } catch (const std::runtime_error& e) {
+        if (std::string(e.what())!="deadline") throw;
+    }
+}
 }
 int main() {
     try {
+        review_order();
         // Quarter-orbit and long-way arcs with analytic circular solutions.
         const double pi=std::acos(-1.);
         // A 60 degree free turn requires rp = mu / v-infinity squared.

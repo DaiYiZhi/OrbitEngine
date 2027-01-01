@@ -1,5 +1,6 @@
 #include <orbit/engine.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -287,6 +288,117 @@ void rail_fleet(WorldSpec spec) {
     }
 }
 
+void large_rail(WorldSpec spec) {
+    // Exercise the extra range passes, odd final lane, dense output, and
+    // restoring a saved predictor across both a force and an impulse.
+    std::vector<BodySpec> bodies;
+    for (int i=0;i<8203;++i) {
+        auto probe=body("probe",0.,{200.+i,40.,2.},{3.,0.,.1});
+        probe.id+=std::to_string(i);
+        bodies.push_back(probe);
+    }
+    Force burn;
+    burn.body_id=bodies.back().id;
+    burn.frame=Frame::RTN;
+    burn.reference_body_id="primary";
+    burn.vector={0.,.01,0.};
+    burn.duration_s=1.;
+    burn.mass_kg=Polynomial{1.,-.01,0.};
+    World serial(spec,bodies);
+    spec.gravity_threads=6;
+    World parallel(spec,bodies);
+    const std::vector<Input> inputs{burn,Impulse{burn.body_id,1.,{0.,1.,0.},.9}};
+    for (auto* w:{&serial,&parallel}) w->schedule_many(inputs);
+    for (double t:{.001,.002,.01,.5,1.,2.,3.}) {
+        serial.advance_to(t);
+        parallel.advance_to(t);
+        const auto a=serial.state(),b=parallel.state();
+        check(a.time_s==t && b.time_s==t && a.rows==b.rows && a.mass_kg==b.mass_kg,
+              "Parallel endpoint mismatch");
+        const std::vector<double> times{t,std::nextafter(t,0.)};
+        check(serial.sample(times)==parallel.sample(times),"Parallel trajectory mismatch");
+        if (t==.5) parallel=World::fork(parallel.checkpoint());
+    }
+    check(parallel.events(0,"impulse").size()==1 && parallel.state().mass_kg.back()==.9,
+          "Missing impulse at parallel endpoint");
+}
+
+// Force a rejected step after an accepted one. Check the real IAS15 retry
+// path with a deliberately oversized step, including the saved er/br columns.
+struct Oscillators {
+    reb_simulation* sim;
+    int first,end;
+    static void force(void* context,double) {
+        const auto& range=*static_cast<Oscillators*>(context);
+        for (int i=range.first;i<range.end;++i) {
+            auto& p=range.sim->particles[i];
+            const double k=i+1==int(range.sim->N) ? 9. : 1.;
+            p.ax=-k*p.x;
+            p.ay=-k*p.y;
+            p.az=0.;
+        }
+    }
+    static void whole(reb_simulation* sim) {
+        Oscillators group{sim,0,int(sim->N)};
+        force(&group,sim->t);
+    }
+    static void split(reb_simulation* sim,const reb_ias15_pass* step,
+                      reb_ias15_correct_range work,double* maxima) {
+        // Reverse the ranges to exercise an extreme in the last lane.
+        for (int k=2;k>=0;--k) {
+            Oscillators group{sim,int(sim->N)*k/3,int(sim->N)*(k+1)/3};
+            double values[3]{};
+            work(step,group.first,group.end,force,&group,values);
+            for (int i=0;i<3;++i) maxima[i]=std::max(maxima[i],values[i]);
+        }
+    }
+};
+
+void parallel_retry() {
+    std::vector<Row> reference;
+    std::array<std::uint64_t,4> prior{};
+    for (bool split:{false,true}) {
+        std::unique_ptr<reb_simulation,decltype(&reb_simulation_free)> s(
+            reb_simulation_create(),reb_simulation_free);
+        s->G=0.;
+        s->gravity=reb_simulation::REB_GRAVITY_NONE;
+        s->integrator=reb_simulation::REB_INTEGRATOR_IAS15;
+        s->exact_finish_time=1;
+        s->additional_forces=Oscillators::whole;
+        for (int i=0;i<8203;++i) {
+            reb_particle p{};
+            p.x=1.+i*.001;
+            // A circular oscillator keeps |a| nonzero through quarter turns.
+            p.vy=(i==8202 ? 3. : 1.)*p.x;
+            reb_simulation_add(s.get(),p);
+        }
+        if (split) reb_ias15_set_dispatch(s.get(),Oscillators::split);
+        std::array<std::uint64_t,4> counts{};
+        check(!reb_simulation_diagnostics_begin(s.get(),counts.data()),"Missing IAS15 diagnostics");
+        s->dt=.001;
+        const auto first=reb_simulation_integrate_independent(s.get(),.001);
+        s->dt=1.;
+        // A new integrate() call would reset dt_last_done before the retry.
+        reb_simulation_steps(s.get(),1);
+        const bool retried=counts[1]>0;
+        const auto final=reb_simulation_integrate_independent(s.get(),1.5);
+        reb_simulation_diagnostics_end(s.get());
+        reb_ias15_set_dispatch(nullptr,nullptr);
+        check(first==REB_STATUS_SUCCESS && final==REB_STATUS_SUCCESS && s->t==1.5 && retried,
+              "Did not exercise rejected trial");
+        if (!split) prior=counts;
+        check(counts==prior,"Changed IAS15 accept/reject counts");
+        for (unsigned i=0;i<s->N;++i) {
+            const auto& p=s->particles[i];
+            const Row state{p.x,p.y,p.z,p.vx,p.vy,p.vz};
+            if (!split) reference.push_back(state);
+            check(state==reference.at(i),"Changed state after rejected trial");
+            close_to(p.x,(1.+i*.001)*std::cos(i==8202?4.5:1.5),1.e-11,"Oscillator trajectory");
+            close_to(p.y,(1.+i*.001)*std::sin(i==8202?4.5:1.5),1.e-11,"Oscillator phase");
+        }
+    }
+}
+
 void rail() {
     const RailFixture si("m"), km("km"), cm("cm"), unknown("ft");
     WorldSpec spec;
@@ -295,6 +407,7 @@ void rail() {
     spec.rail_sha256 = "4e8bc7c704a607371be3e9a6189e0f5f6a0ac99d4ac8259e2e977a413a51d6bb";
     World pure(spec);
     rail_fleet(spec);
+    large_rail(spec);
     {
         // Exercise the shortened last knot and a surface hit. The only
         // difference between the worlds is the distant shapes' radii.
@@ -410,6 +523,7 @@ int main() {
         finite_mass();
         mixed_order();
         rail();
+        parallel_retry();
     } catch (const std::exception& e) {
         std::cerr << "Orbit physics check failed: " << e.what() << '\n';
         return 1;

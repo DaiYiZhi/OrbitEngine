@@ -3,6 +3,7 @@
 #include "mission.hpp"
 #include "relative.hpp"
 #include "burn_interval.hpp"
+#include "review_queue.hpp"
 #include <tuple>
 #include <algorithm>
 #include <cmath>
@@ -12,8 +13,6 @@
 #include <set>
 #include <stdexcept>
 #include <atomic>
-#include <deque>
-#include <future>
 #include <thread>
 
 namespace orbit_planner {
@@ -884,7 +883,7 @@ struct Search {
 };
 
 template<class VisitRoute>
-void ordered_routes(const std::vector<Route>& options,const Checkpoint& budget,VisitRoute visit) {
+bool ordered_routes(const std::vector<Route>& options,const Checkpoint& budget,VisitRoute visit) {
     // Keep distinct flyby paths in the short list before retrying nearby
     // dates of the cheapest path.
     std::set<RouteKey> tried;
@@ -896,9 +895,10 @@ void ordered_routes(const std::vector<Route>& options,const Checkpoint& budget,V
             if (done[i] || (pass==0 && !tried.insert(signature(route)).second)) continue;
             done[i]=true;
             budget();
-            if (visit(route)) return;
+            if (visit(route)) return true;
         }
     }
+    return false;
 }
 } // namespace
 
@@ -952,7 +952,7 @@ void solve_parallel(const Request& request,const Checkpoint& budget,const Attemp
         if (cancel.load(std::memory_order_relaxed)) throw std::runtime_error("Search stopped");
         budget();
     };
-    struct RejectedReview { std::string reason; };
+    struct RejectedReview : std::invalid_argument { using std::invalid_argument::invalid_argument; };
     const auto run=[&](const Route& route) {
         poll();
         // Every thread owns its ephemeris sampler and mutable probe state.
@@ -973,53 +973,54 @@ void solve_parallel(const Request& request,const Checkpoint& budget,const Attemp
             throw;
         }
     };
-    // Never queue the full initial grid. Keep at most width independent
-    // reviews alive, and resolve them in ranking order even on a slow core.
-    std::deque<std::future<Publish>> pending;
-    std::size_t accepted=0,tries=0;
+    detail::ReviewQueue pending(width);
+    std::size_t accepted=0,tries=0,extra=0;
+    // Start only as many reviews as useful results. Widen on rejection
+    // (1,2,4,... up to the configured limit), then back off on success.
+    // A continuous scan always uses its full budget.
+    const auto demand=[&] {
+        if (request.search.continuous) return 2*width;
+        return std::min(2*width,request.search.results-accepted)+extra;
+    };
     std::string reason,review_error;
-    auto consume=[&] {
-        auto next=std::move(pending.front());
-        pending.pop_front();
-        Publish publish;
-        try { publish=next.get(); }
+    auto consume=[&](detail::ReviewQueue::Result& next) {
+        try { if (next.error) std::rethrow_exception(next.error); }
         catch (const RejectedReview& e) {
-            review_error=e.reason;
+            extra=std::min(width-1,2*extra+1);
+            review_error=e.what();
             if (request.rejected) request.rejected(review_error);
             return false;
         }
         catch (const std::invalid_argument& e) {
+            extra=std::min(width-1,2*extra+1);
             reason=e.what();
             if (request.rejected) request.rejected(reason);
             return false;
         }
-        publish();
+        next.publish();
+        extra/=2;
         return ++accepted>=request.search.results && !request.search.continuous;
     };
     try {
-        ordered_routes(options,budget,[&](const Route& route){
-            pending.push_back(std::async(std::launch::async,run,std::cref(route)));
+        const bool enough=ordered_routes(options,budget,[&](const Route& route){
+            while (auto ready=pending.take(demand()))
+                if (consume(*ready)) return true;
+            pending.submit([&,item=&route]{return run(*item);});
             ++tries;
             if (request.progress) request.progress(search.examined,tries);
-            return pending.size()==width && consume();
+            return false;
         });
-        while (!pending.empty() && (accepted<request.search.results || request.search.continuous))
-            if (consume()) break;
+        if (!enough) while (auto ready=pending.take(0))
+            if (consume(*ready)) break;
     } catch (...) {
         cancel=true;
         // Preserve fully reviewed later choices on timeout or manual stop.
         // Partial, rejected and cancelled attempts have no publish callback.
-        while (!pending.empty()) {
-            auto next=std::move(pending.front());
-            pending.pop_front();
-            Publish ready;
-            try { ready=next.get(); }
-            catch (...) { continue; }
-            ready();
-        }
+        pending.publish_completed();
         throw;
     }
-    cancel=true; // async futures join before the request and options expire
+    cancel=true;
+    pending.close();
     if (!accepted && !review_error.empty()) throw std::invalid_argument(review_error);
     if (!accepted) throw std::invalid_argument("No converged trajectory in the search budget: "+reason);
 }

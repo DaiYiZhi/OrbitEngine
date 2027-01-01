@@ -1,4 +1,5 @@
 #include <orbit/engine.hpp>
+#include <orbit/batch.hpp>
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -238,6 +239,53 @@ void simultaneous() {
     for (const auto& e:hits) near(e.time_s,.01,1e-7);
     CHECK(world.events(hits.back().sequence).empty());
 }
+
+void batches() {
+    WorldSpec spec;
+    spec.contacts=true;
+    World source(spec,{ball("a",-2.,1.),ball("b",2.,-1.)});
+    source.advance_to(.25);
+    const auto point=source.checkpoint();
+    const auto original=source.handle("a");
+    const BatchOptions config{4,4,1};
+    const auto width=WorldBatch::concurrency(11,config);
+    CHECK(width>=1 && width<=4 && WorldBatch::concurrency(0,config)==0);
+    CHECK(WorldBatch::concurrency(11,{0,3,2})==1);
+    std::vector<std::vector<Row>> states(11);
+    std::vector<double> hits(11);
+    const auto done=WorldBatch::fork(point,11,config,[&](std::size_t i,World& w) {
+        CHECK(w.handle("a").world!=original.world && w.time_s()==.25 && w.contacts_enabled());
+        w.schedule_many({Impulse{"a",.5,{double(i),0.,0.},{}}});
+        w.advance_to(2.);
+        states[i]=w.state().rows;
+        hits[i]=w.events(0,"contact.begin").at(0).time_s;
+    });
+    CHECK(done==11 && source.time_s()==.25 && source.events().empty());
+    for (std::size_t i=0;i<done;++i) {
+        auto w=World::fork(point);
+        w.schedule_many({Impulse{"a",.5,{double(i),0.,0.},{}}});
+        w.advance_to(2.);
+        CHECK(states[i]==w.state().rows && hits[i]==w.events(0,"contact.begin").at(0).time_s);
+    }
+    std::atomic<bool> stop{false};
+    CHECK(WorldBatch::run(100,{1,1,4},[&](auto i,auto slot,auto lanes) {
+        CHECK(slot==0 && lanes==1);
+        if (i==2) stop=true;
+    },&stop)==3);
+    CHECK(WorldBatch::fork(point,11,config,[](auto,auto&){CHECK(false);},&stop)==0);
+    rejects([&]{WorldBatch::concurrency(1,{1,1,0});});
+    rejects([&]{WorldBatch::fork({},1,config,[](auto,auto&){});});
+    std::atomic<int> active{};
+    bool failed=false;
+    try {
+        WorldBatch::run(100,config,[&](auto i,auto,auto) {
+            ++active;
+            --active;
+            if (i==1) throw std::runtime_error("trial error");
+        });
+    } catch (const std::runtime_error& e) { failed=std::string(e.what())=="trial error"; }
+    CHECK(failed && active==0);
+}
 } // namespace
 
 int main(int argc,char** argv) {
@@ -254,4 +302,5 @@ int main(int argc,char** argv) {
     selected_rows();
     refined_sweeps();
     simultaneous();
+    batches();
 }

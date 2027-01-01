@@ -285,6 +285,31 @@ Json wait_for_group(Session& s,const std::string& job) {
     throw std::runtime_error("Timed out waiting for formation");
 }
 
+void review_demand(const Path& root) {
+    WorldSpec spec;
+    spec.contacts=true;
+    Session s(root,spec);
+    s.run("load",R"({"level":"solar"})");
+    const auto initial=s.host.state();
+    const std::string args=R"({"body_id":"SC-04","generation":1,"mode":"journey","effective_s":2,)"
+        R"("target_id":"moon","via":[],"flight_s":65000,"altitude_m":100000,"optimize":true,)"
+        R"("contact_mode":"surfaces","background":true,"workers":8,"results":)";
+    for (const int count:{1,4}) {
+        const auto id=s.run("preview",args+std::to_string(count)+"}").at("search_id").string();
+        Json result;
+        const auto limit=std::chrono::steady_clock::now()+std::chrono::seconds(15);
+        do {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            result=s.run("search.poll","{\"mode\":\"journey\",\"search_id\":\""+id+"\"}");
+        } while (result.at("done").kind!='t' && std::chrono::steady_clock::now()<limit);
+        CHECK(result.at("done").kind=='t' && result.at("timed_out").kind=='f');
+        CHECK(result.at("choices").array.size()==std::size_t(count));
+        CHECK(result.at("attempted").numeric()==count && result.at("reviewed").numeric()==count);
+        CHECK(s.host.time_s()==initial.time_s && s.host.state().rows==initial.rows &&
+              s.host.state().mass_kg==initial.mass_kg && s.host.events().empty());
+    }
+}
+
 void formation_transfer(const Path& root) {
     WorldSpec defaults;
     defaults.contacts=true;
@@ -612,6 +637,7 @@ int main(int argc,char** argv) {
         journey_scope(root);
         docking_exercise(root);
         steering(root);
+        review_demand(root);
         formation_transfer(root);
         fleet_clock(root);
         orbit_only(root);

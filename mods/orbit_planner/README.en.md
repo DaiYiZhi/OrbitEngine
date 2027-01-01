@@ -77,6 +77,8 @@ Use `solve(request, budget, state_at, review)` for a serial search. Set `environ
 
 ### Parallel review
 
+The worker count is a ceiling. A finite search starts with the requested number of results up to that ceiling, expands on rejection and backs off on success. Continuous searches can use the full width. Completed work releases its worker even if a higher-ranked route is still running. At most twice the width of reviews can be running or waiting for ordered publication. On cancellation the coordinator joins the workers and can retain completed reviews in rank order.
+
 Use `solve_parallel` only when the application can isolate each review world. The coordinator screens candidates. Each worker invokes its supplied `Shooter` once, synchronously, and returns a `Publish` callback. The coordinator publishes in candidate order. Never keep references to the shooter, the worker's checkpoint or local scratch data. Deadline checks may run concurrently. Workers finish before the call returns.
 
 OrbitGame's automatic route search uses half the logical CPU count, clamped to 1–8 workers. Explicit settings are 1–16 and limited by available work and cores. This controls **candidate review**. `WorldSpec::gravity_threads` controls **integration within a world**. Avoid creating a full integration pool for every small trial. Serial `solve` and torch search remain serial.

@@ -1,4 +1,5 @@
 #include <orbit/engine.hpp>
+#include <orbit/batch.hpp>
 #include "kernel.hpp"
 #include "program.hpp"
 #include <algorithm>
@@ -164,10 +165,11 @@ struct World::Impl {
     double tick_epoch{};
     std::uint64_t ticks{}, revision{};
 
-    explicit Impl(const Checkpoint::Data& d,const ContactQuery* filter=nullptr)
+    explicit Impl(const Checkpoint::Data& d,const ContactQuery* filter=nullptr,unsigned lane_limit=0)
         : spec(d.spec), query(filter ? std::optional<ContactQuery>(*filter) : d.query),
           generation(d.generation), touching(d.touching),
           tick_epoch(d.tick_epoch), ticks(d.ticks), revision(d.revision) {
+        if (lane_limit) spec.gravity_threads=std::min(spec.gravity_threads,lane_limit);
         validate(spec,d.dynamic);
         if (filter) {
             // A fresh query starts its own overlap history.
@@ -723,6 +725,16 @@ Checkpoint World::checkpoint() const {
 World World::fork(const Checkpoint& point) {
     require(bool(point.data_),"Empty checkpoint");
     return World(std::make_unique<Impl>(*point.data_));
+}
+
+std::size_t WorldBatch::fork(const Checkpoint& point,std::size_t count,const BatchOptions& options,
+                             const Trial& trial,const std::atomic<bool>* stop) {
+    require(point.data_ && trial,"Expected a checkpoint and a batch trial");
+    const auto data=point.data_;
+    return run(count,options,[&](std::size_t i,std::size_t,unsigned lanes) {
+        World branch(std::make_unique<World::Impl>(*data,nullptr,lanes));
+        trial(i,branch);
+    },stop);
 }
 World World::forecast(const Checkpoint& point,const ContactQuery& query) {
     require(bool(point.data_),"Empty checkpoint");

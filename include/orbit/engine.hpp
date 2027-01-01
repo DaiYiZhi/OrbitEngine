@@ -171,6 +171,7 @@ class Checkpoint {
     struct Data;
     std::shared_ptr<const Data> data_;
     friend class World;
+    friend class WorldBatch;
 };
 
 class World {
@@ -207,6 +208,7 @@ public:
     static World fork(const Checkpoint& checkpoint);
 private:
     friend class Host;
+    friend class WorldBatch;
     static World forecast(const Checkpoint&,const ContactQuery&);
     bool sample_window(double epoch,double limit,std::vector<Row>& rows,std::vector<double>& masses);
     Progress control_window(double until, const std::vector<std::string>& renew,

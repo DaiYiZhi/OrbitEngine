@@ -45,7 +45,7 @@ else()
     endif()
 endif()
 foreach(item IN ITEMS orbit_planner/mission.hpp orbit_planner/burn_interval.hpp orbit_planner/planner.cpp orbit_planner/torch.cpp orbit_planner/CMakeLists.txt
-                      orbit_planner/relative.hpp orbit_planner/relative.cpp orbit_planner/lambert.cpp
+                      orbit_planner/relative.hpp orbit_planner/relative.cpp orbit_planner/lambert.cpp orbit_planner/review_queue.hpp
                       orbit_constraints/orbit_constraints.hpp orbit_constraints/orbit_constraints.cpp
                       orbit_constraints/CMakeLists.txt)
     if(NOT EXISTS "${extension_root}/${item}")

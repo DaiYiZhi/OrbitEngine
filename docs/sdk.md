@@ -4,6 +4,31 @@
 
 从外部 C++17 工程加载一个控制器，验证持续施力、停止和存档分支。以下操作针对已经安装或解压的 SDK。模板的编译和无窗口验证只需要 CMake 3.20 以上、编译器、构建工具及 SDK 的动态库。无需原游戏源码、Python、Godot 或关卡。Linux 使用 x86-64 与兼容的 C++ 运行库，Windows 使用与 SDK 匹配的 MinGW-w64 x64 环境。模板依赖包含宿主的 SDK。
 
+## 批量运行独立世界
+
+在这版 SDK 中包含 `<orbit/batch.hpp>`，链接 `orbit::engine`。新符号需要配套的引擎库。旧客户端和控制器 ABI 不变。下面的示例从已建好的 `World source` 同时推进多个不同终点，按任务编号保存结果。
+
+```cpp
+std::vector<orbit::State> results(16);
+std::atomic<bool> stop{false};
+orbit::BatchOptions limits{8, 8, 1};
+const auto point = source.checkpoint();
+const auto start = source.time_s();
+const auto done = orbit::WorldBatch::fork(point, results.size(), limits,
+    [&](std::size_t i, orbit::World& branch) {
+        const auto until = start + 360. + i;
+        if (branch.advance_to(until).time_s != until)
+            throw std::runtime_error("Insufficient coverage");
+        results[i] = branch.state();
+    }, &stop);
+```
+
+- `BatchOptions{workers, cpu_budget, threads_per_world}` 依次限制并发世界数、整批可使用的计算线程数、每场积分线程数。前两个 0 表示自动。第三项默认 1，允许 1～64。CPU 预算包含调用者。Linux 优先读取调用线程的 CPU 亲和性，其他情况参考逻辑处理器数量。另有 CPU 配额或同时运行多个批次时请显式划分预算。Jolt 子进程和调用方额外创建的线程需要另留资源。
+- `WorldBatch::concurrency(count, limits)` 返回本次最大并发数。线程在一次调用内复用，完成后动态领取下一个任务。每次 `fork` 任务都使用独立分支，保持检查点的输入、接触策略和精度，积分线程数还受原世界设置限制。
+- 如需不同初态或独立 Host 会话，可调用 `WorldBatch::run(count, limits, fn, &stop)`。回调 `fn(index, slot, lanes)` 在同一批中每个 slot 只属于一个工作线程。按 index 写入预先分配的不同结果行。由调用方将 lanes 用作每个世界的线程上限。使用插件时需要从 Host 检查点分叉，不能把同一个可变实例交给多个任务。
+- stop 是可选的只读原子标志。停止后不再领取新任务，已经领取的任务仍须结束，长任务可自行检查标志。正常返回已完成的任务数。出现异常后停止派发，所有线程退出后重抛首次记录的异常，不回滚已写入的外部结果。回调不得保留分支引用或跨世界复用句柄。
+- 独立源码的 `examples/world_batch.cpp` 可在装有此版本 SDK 时编译为 `world_batch`。完整游戏工作区也可单独构建 Linux 目标 `orbit_world_batch`。参数依次为含 earth 的 Rail 文件、JoltConsumer、任务数、每场船数、并发世界数、每场积分线程数。输出包含逐任务终点、接触数、第一艘船的六分量以及整批耗时。
+
 ## 按区间读取已接受轨迹
 
 从本源码构建的 1.0.4.0 SDK 增加 `World::sample_ranges(const std::vector<SampleRange>&)`，旧的 `sample(times)` 保持整表语义。每个 `SampleRange{time_s, first, count}` 在最近成功窗口中读取当前目录从零开始的连续行，结果为按请求顺序拼接的 `std::vector<Row>`。行序包含开头的 Rail 行，与 `state().ids` 一致。允许重复、重叠和乱序，空请求表返回空结果。

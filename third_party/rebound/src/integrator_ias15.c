@@ -64,8 +64,8 @@ struct reb_dpconst7 {
 };
 
 // Helper functions for resetting the b and e coefficients
-static void copybuffers(const struct reb_dpconst7 _a, const struct reb_dpconst7 _b, int N3);
-static void predict_next_step(double ratio, int N3,  const struct reb_dpconst7 _e, const struct reb_dpconst7 _b, const struct reb_dpconst7 e, const struct reb_dpconst7 b);
+static void copybuffers(const struct reb_dpconst7 _a, const struct reb_dpconst7 _b, int first, int N3);
+static void predict_next_step(double ratio, int first, int N3,  const struct reb_dpconst7 _e, const struct reb_dpconst7 _b, const struct reb_dpconst7 e, const struct reb_dpconst7 b);
 
 
 /////////////////////////
@@ -205,16 +205,17 @@ void reb_integrator_ias15_alloc(struct reb_simulation* r){
 
 }
 
-// One Gauss-Radau corrector pass. Only an explicitly independent
-// external field can supply forces for a disjoint range. Error selection,
-// rejection, accepted endpoints and dense-output observation remain global.
+// Independent external fields may work on disjoint particle ranges. The
+// owner performs all step decisions, time updates and observer callbacks.
 struct reb_ias15_pass {
     struct reb_simulation* r;
     int* map;
     double begin;
     double *csx, *csv, *csa0, *at, *x0, *v0, *a0, *megno;
     struct reb_vec3d* gravity_cs;
-    struct reb_dpconst7 b, g, csb;
+    struct reb_dpconst7 b, g, csb, e, er, br;
+    double dt_done;
+    int initialize, retry;
 };
 
 #ifdef ORBIT_EMBEDDED_IAS15
@@ -226,8 +227,217 @@ void reb_ias15_set_dispatch(const struct reb_simulation* r, reb_ias15_dispatch f
 }
 #endif
 
+// Identical scalar equations for serial and partitioned work. The dispatch
+// call is a barrier. No range may decide a step or access another range.
+static inline void rows(const struct reb_ias15_pass* step, int N, int parallel,
+        void (*fn)(const struct reb_ias15_pass*, int, int, void (*)(void*,double), void*, double*),
+        double* maxima){
+#ifdef ORBIT_EMBEDDED_IAS15
+    if (parallel){
+        range_dispatch(step->r, step, fn, maxima);
+        return;
+    }
+#else
+    (void)parallel;
+#endif
+    fn(step, 0, N, NULL, NULL, maxima);
+}
+
+static void prepare_range(const struct reb_ias15_pass* step, int first, int N){
+    const struct reb_simulation* r = step->r;
+    const struct reb_particle* particles = r->particles;
+    const int* map = step->map;
+    const int N3 = 3*N;
+    double *x0=step->x0, *v0=step->v0, *a0=step->a0, *csa0=step->csa0;
+    const struct reb_dpconst7 b=step->b, g=step->g, csb=step->csb;
+    const struct reb_vec3d* gravity_cs=step->gravity_cs;
+    for(int k=first;k<N;k++) {
+        int mk = map[k];
+        x0[3*k]   = particles[mk].x;
+        x0[3*k+1] = particles[mk].y;
+        x0[3*k+2] = particles[mk].z;
+        v0[3*k]   = particles[mk].vx;
+        v0[3*k+1] = particles[mk].vy;
+        v0[3*k+2] = particles[mk].vz;
+        a0[3*k]   = particles[mk].ax;
+        a0[3*k+1] = particles[mk].ay;
+        a0[3*k+2] = particles[mk].az;
+    }
+    if (r->gravity==REB_GRAVITY_COMPENSATED){
+        for(int k=first;k<N;k++) {
+            int mk = map[k];
+            csa0[3*k]   = gravity_cs[mk].x;
+            csa0[3*k+1] = gravity_cs[mk].y;
+            csa0[3*k+2] = gravity_cs[mk].z;
+        }
+    }else{
+        for(int k=3*first;k<N3;k++) {
+            csa0[k]   = 0;
+        }
+    }
+    for (int k=3*first;k<N3;k++){
+        csb.p0[k] = 0.;
+        csb.p1[k] = 0.;
+        csb.p2[k] = 0.;
+        csb.p3[k] = 0.;
+        csb.p4[k] = 0.;
+        csb.p5[k] = 0.;
+        csb.p6[k] = 0.;
+    }
+
+    for(int k=3*first;k<N3;k++) {
+        g.p0[k] = b.p6[k]*d[15] + b.p5[k]*d[10] + b.p4[k]*d[6] + b.p3[k]*d[3]  + b.p2[k]*d[1]  + b.p1[k]*d[0]  + b.p0[k];
+        g.p1[k] = b.p6[k]*d[16] + b.p5[k]*d[11] + b.p4[k]*d[7] + b.p3[k]*d[4]  + b.p2[k]*d[2]  + b.p1[k];
+        g.p2[k] = b.p6[k]*d[17] + b.p5[k]*d[12] + b.p4[k]*d[8] + b.p3[k]*d[5]  + b.p2[k];
+        g.p3[k] = b.p6[k]*d[18] + b.p5[k]*d[13] + b.p4[k]*d[9] + b.p3[k];
+        g.p4[k] = b.p6[k]*d[19] + b.p5[k]*d[14] + b.p4[k];
+        g.p5[k] = b.p6[k]*d[20] + b.p5[k];
+        g.p6[k] = b.p6[k];
+    }
+}
+
+static void timescale_range(const struct reb_ias15_pass* step, int first, int N,
+                          void (*acceleration)(void*,double), void* user, double* maxima){
+    (void)acceleration;
+    (void)user;
+    const struct reb_simulation* r=step->r;
+    const double* a0=step->a0;
+    const struct reb_dpconst7 b=step->b;
+    maxima[0]=maxima[1]=maxima[2]=0.;
+    if (r->ri_ias15.adaptive_mode==REB_IAS15_INDIVIDUAL){
+        for (int k=3*first;k<3*N;++k){
+            const double errork=fabs(b.p6[k]/step->at[k]);
+            if (isnormal(errork) && errork>maxima[0]) maxima[0]=errork;
+        }
+        return;
+    }
+    const unsigned int Nreal = N;
+    double min_timescale2 = INFINITY;  // note factor of dt_done**2 not included
+    for(unsigned int i=first;i<Nreal;i++){
+        double a0i = 0; // (acceleration at beginning of timestep)^2
+        double y2 = 0;  // (accaleration at end of timestep)^2
+        double y3 = 0;  // (jerk * dt_done)^2
+        double y4 = 0;  // (snap * dt_done^2)^2
+        double y5 = 0;  // (crackle * dt_done^3)^2
+        for(unsigned int k=3*i;k<3*(i+1);k++) {
+            a0i += a0[k]*a0[k];
+            double tmp = a0[k] + b.p0[k] + b.p1[k] + b.p2[k] + b.p3[k] + b.p4[k] + b.p5[k] + b.p6[k];
+            y2 += tmp*tmp;
+            tmp = b.p0[k] + 2.* b.p1[k] + 3.* b.p2[k] + 4.* b.p3[k] + 5.* b.p4[k] + 6.* b.p5[k] + 7.* b.p6[k];
+            y3 += tmp*tmp;
+            tmp = 2.* b.p1[k] + 6.* b.p2[k] + 12.* b.p3[k] + 20.* b.p4[k] + 30.* b.p5[k] + 42.* b.p6[k];
+            y4 += tmp*tmp;
+            tmp = 6.* b.p2[k] + 24.* b.p3[k] + 60.* b.p4[k] + 120.* b.p5[k] + 210.* b.p6[k];
+            y5 += tmp*tmp;
+        }
+        if (!isnormal(a0i)){
+            // Skip particles which do not experience any acceleration or
+            // have acceleration which is inf or Nan.
+            continue;
+        }
+        double timescale2 = 0;
+        if (r->ri_ias15.adaptive_mode == REB_IAS15_PRS23){
+            timescale2 = 2.*y2/(y3+sqrt(y4*y2)); // PRS23
+        }else if (r->ri_ias15.adaptive_mode == REB_IAS15_AARSETH85){
+            timescale2 = (sqrt(y2*y4)+y3) / (sqrt(y3*y5)+y4); // A85
+        }
+
+        if (isnormal(timescale2) && timescale2<min_timescale2){
+            min_timescale2 = timescale2;
+        }
+    }
+    // Maximum of the negated bounds gives the exact global minimum,
+    // including an empty range's neutral -infinity.
+    maxima[0]=-min_timescale2;
+}
+
+static void finish_range(const struct reb_ias15_pass* step, int first, int N,
+                          void (*acceleration)(void*,double), void* user, double* maxima){
+    (void)acceleration;
+    (void)user;
+    maxima[0]=maxima[1]=maxima[2]=0.;
+    struct reb_particle* particles=step->r->particles;
+    const int* map=step->map;
+    const double dt_done=step->dt_done;
+    double *x0=step->x0, *v0=step->v0, *csx=step->csx, *csv=step->csv;
+    const double* a0=step->a0;
+    const struct reb_dpconst7 b=step->b;
+    // Find new position and velocity values at end of the sequence
+    for(int k=3*first;k<3*N;++k) {
+        // Note: dt_done*dt_done is not precalculated to avoid
+        //       biased round-off errors when a fixed timestep is used.
+        add_cs(&(x0[k]), &(csx[k]), b.p6[k]/72.*dt_done*dt_done);
+        add_cs(&(x0[k]), &(csx[k]), b.p5[k]/56.*dt_done*dt_done);
+        add_cs(&(x0[k]), &(csx[k]), b.p4[k]/42.*dt_done*dt_done);
+        add_cs(&(x0[k]), &(csx[k]), b.p3[k]/30.*dt_done*dt_done);
+        add_cs(&(x0[k]), &(csx[k]), b.p2[k]/20.*dt_done*dt_done);
+        add_cs(&(x0[k]), &(csx[k]), b.p1[k]/12.*dt_done*dt_done);
+        add_cs(&(x0[k]), &(csx[k]), b.p0[k]/6.*dt_done*dt_done);
+        add_cs(&(x0[k]), &(csx[k]), a0[k]/2.*dt_done*dt_done);
+        add_cs(&(x0[k]), &(csx[k]), v0[k]*dt_done);
+        add_cs(&(v0[k]), &(csv[k]), b.p6[k]/8.*dt_done);
+        add_cs(&(v0[k]), &(csv[k]), b.p5[k]/7.*dt_done);
+        add_cs(&(v0[k]), &(csv[k]), b.p4[k]/6.*dt_done);
+        add_cs(&(v0[k]), &(csv[k]), b.p3[k]/5.*dt_done);
+        add_cs(&(v0[k]), &(csv[k]), b.p2[k]/4.*dt_done);
+        add_cs(&(v0[k]), &(csv[k]), b.p1[k]/3.*dt_done);
+        add_cs(&(v0[k]), &(csv[k]), b.p0[k]/2.*dt_done);
+        add_cs(&(v0[k]), &(csv[k]), a0[k]*dt_done);
+    }
+    // Swap particle buffers
+    for(int k=first;k<N;++k) {
+        int mk = map[k];
+        particles[mk].x = x0[3*k+0]; // Set final position
+        particles[mk].y = x0[3*k+1];
+        particles[mk].z = x0[3*k+2];
+
+        particles[mk].vx = v0[3*k+0];    // Set final velocity
+        particles[mk].vy = v0[3*k+1];
+        particles[mk].vz = v0[3*k+2];
+    }
+}
+
+static void predict_range(const struct reb_ias15_pass* step, int first, int N,
+                          void (*acceleration)(void*,double), void* user, double* maxima){
+    (void)acceleration;
+    (void)user;
+    maxima[0]=maxima[1]=maxima[2]=0.;
+    struct reb_simulation* r=step->r;
+    const int* map=step->map;
+    struct reb_particle* particles=r->particles;
+    if (step->retry){
+        const double *x0=step->x0, *v0=step->v0, *a0=step->a0;
+        for(int k=first;k<N;++k) {
+            int mk = map[k];
+            particles[mk].x = x0[3*k+0]; // Set initial position
+            particles[mk].y = x0[3*k+1];
+            particles[mk].z = x0[3*k+2];
+
+            particles[mk].vx = v0[3*k+0];    // Set initial velocity
+            particles[mk].vy = v0[3*k+1];
+            particles[mk].vz = v0[3*k+2];
+
+            particles[mk].ax = a0[3*k+0];    // Set initial acceleration
+            particles[mk].ay = a0[3*k+1];
+            particles[mk].az = a0[3*k+2];
+        }
+        if (r->dt_last_done!=0.)
+            predict_next_step(r->dt/r->dt_last_done,3*first,3*N,step->er,step->br,step->e,step->b);
+    }else{
+        copybuffers(step->e,step->er,3*first,3*N);
+        copybuffers(step->b,step->br,3*first,3*N);
+        predict_next_step(r->dt/step->dt_done,3*first,3*N,step->e,step->b,step->e,step->b);
+    }
+}
+
 static void correct_range(const struct reb_ias15_pass* step, int first, int N,
                           void (*acceleration)(void*,double), void* user, double* maxima){
+    if (step->initialize){
+        // Fuse the initial acceleration and history setup with the first
+        // pass so there is no extra wakeup before the first Radau node.
+        acceleration(user,step->begin);
+        prepare_range(step,first,N);
+    }
     struct reb_simulation* const r = step->r;
     struct reb_particle* const particles = r->particles;
     const int* map = step->map;
@@ -457,9 +667,14 @@ static int reb_integrator_ias15_step_try(struct reb_simulation* r) {
         N = r->N;
         map = r->ri_ias15.map; // identity map
     }
-    const int N3 = 3*N;
-
-    reb_simulation_update_acceleration(r);
+#ifdef ORBIT_EMBEDDED_IAS15
+    const int parallel=range_owner==r && range_dispatch && r->G==0. &&
+        r->gravity==REB_GRAVITY_NONE && !r->N_var && !r->calculate_megno &&
+        r->integrator==REB_INTEGRATOR_IAS15;
+#else
+    const int parallel=0;
+#endif
+    if (!parallel) reb_simulation_update_acceleration(r);
 
     double* restrict const csx = r->ri_ias15.csx; 
     double* restrict const csv = r->ri_ias15.csv; 
@@ -475,54 +690,17 @@ static int reb_integrator_ias15_step_try(struct reb_simulation* r) {
     const struct reb_dpconst7 csb= dpcast(r->ri_ias15.csb);
     const struct reb_dpconst7 er = dpcast(r->ri_ias15.er);
     const struct reb_dpconst7 br = dpcast(r->ri_ias15.br);
-    for(int k=0;k<N;k++) {
-        int mk = map[k];
-        x0[3*k]   = particles[mk].x;
-        x0[3*k+1] = particles[mk].y;
-        x0[3*k+2] = particles[mk].z;
-        v0[3*k]   = particles[mk].vx;
-        v0[3*k+1] = particles[mk].vy;
-        v0[3*k+2] = particles[mk].vz;
-        a0[3*k]   = particles[mk].ax;
-        a0[3*k+1] = particles[mk].ay; 
-        a0[3*k+2] = particles[mk].az;
-    }
-    if (r->gravity==REB_GRAVITY_COMPENSATED){
-        for(int k=0;k<N;k++) {
-            int mk = map[k];
-            csa0[3*k]   = gravity_cs[mk].x;
-            csa0[3*k+1] = gravity_cs[mk].y;  
-            csa0[3*k+2] = gravity_cs[mk].z;
-        }
-    }else{
-        gravity_cs = (struct reb_vec3d*)csa0; // Always 0.
-        for(int k=0;k<N3;k++) {
-            csa0[k]   = 0;
-        }
-    }
-    for (int k=0;k<N3;k++){
-        // Memset might be faster!
-        csb.p0[k] = 0.;
-        csb.p1[k] = 0.;
-        csb.p2[k] = 0.;
-        csb.p3[k] = 0.;
-        csb.p4[k] = 0.;
-        csb.p5[k] = 0.;
-        csb.p6[k] = 0.;
-    }
-
-    for(int k=0;k<N3;k++) {
-        g.p0[k] = b.p6[k]*d[15] + b.p5[k]*d[10] + b.p4[k]*d[6] + b.p3[k]*d[3]  + b.p2[k]*d[1]  + b.p1[k]*d[0]  + b.p0[k];
-        g.p1[k] = b.p6[k]*d[16] + b.p5[k]*d[11] + b.p4[k]*d[7] + b.p3[k]*d[4]  + b.p2[k]*d[2]  + b.p1[k];
-        g.p2[k] = b.p6[k]*d[17] + b.p5[k]*d[12] + b.p4[k]*d[8] + b.p3[k]*d[5]  + b.p2[k];
-        g.p3[k] = b.p6[k]*d[18] + b.p5[k]*d[13] + b.p4[k]*d[9] + b.p3[k];
-        g.p4[k] = b.p6[k]*d[19] + b.p5[k]*d[14] + b.p4[k];
-        g.p5[k] = b.p6[k]*d[20] + b.p5[k];
-        g.p6[k] = b.p6[k];
-    }
-
+    if (r->gravity!=REB_GRAVITY_COMPENSATED) gravity_cs=(struct reb_vec3d*)csa0;
     double integrator_megno_thisdt = 0.;
     double integrator_megno_thisdt_init = 0.;
+    struct reb_ias15_pass step = {
+        r, map, r->t, csx, csv, csa0, at, x0, v0, a0, &integrator_megno_thisdt,
+        gravity_cs, b, g, csb, e, er, br, r->dt, parallel, 0
+    };
+    if (!parallel) prepare_range(&step,0,N);
+    // For small rosters the short tail passes cost less than a barrier.
+    const int split_tail=parallel && N>=8192;
+    double scratch[3]={0.};
     if (r->calculate_megno){
         integrator_megno_thisdt_init = w[0]* (r->t-r->megno_initial_t) * reb_tools_megno_deltad_delta(r);
     }
@@ -557,20 +735,9 @@ static int reb_integrator_ias15_step_try(struct reb_simulation* r) {
 
         integrator_megno_thisdt = integrator_megno_thisdt_init;
 
-        const struct reb_ias15_pass step = {
-            r, map, t_beginning, csx, csv, csa0, at, x0, v0, a0, &integrator_megno_thisdt,
-            gravity_cs, b, g, csb
-        };
         double maxima[3]={0.};
-#ifdef ORBIT_EMBEDDED_IAS15
-        if (range_owner == r && range_dispatch && r->G == 0. && r->gravity == REB_GRAVITY_NONE &&
-            !r->N_var && !r->calculate_megno && r->integrator == REB_INTEGRATOR_IAS15){
-            range_dispatch(r, &step, correct_range, maxima);
-        } else
-#endif
-        {
-            correct_range(&step, 0, N, NULL, NULL, maxima);
-        }
+        rows(&step,N,parallel,correct_range,maxima);
+        step.initialize=0;
         predictor_corrector_error = r->ri_ias15.adaptive_mode==REB_IAS15_INDIVIDUAL ?
             maxima[2] : maxima[1]/maxima[0];
     }
@@ -578,6 +745,7 @@ static int reb_integrator_ias15_step_try(struct reb_simulation* r) {
     r->t = t_beginning;
     // Find new timestep
     const double dt_done = r->dt;
+    step.dt_done=dt_done;
 
     double dt_new;
     if (r->ri_ias15.epsilon>0){
@@ -619,14 +787,9 @@ static int reb_integrator_ias15_step_try(struct reb_simulation* r) {
                     integrator_error = maxj/maxa;
                 }
             }else{ // adaptive_mode == REB_IAS15_INDIVIDUAL
-                for(unsigned int k=0;k<N3;k++) {
-                    const double ak  = at[k];
-                    const double bk = b.p6[k];
-                    const double errork = fabs(bk/ak);
-                    if (isnormal(errork) && errork>integrator_error){
-                        integrator_error = errork;
-                    }
-                }
+                double errors[3]={0.};
+                rows(&step,N,split_tail,timescale_range,errors);
+                integrator_error=errors[0];
             }
             // Use error estimate to predict new timestep
             if  (isnormal(integrator_error)){
@@ -635,40 +798,9 @@ static int reb_integrator_ias15_step_try(struct reb_simulation* r) {
                 dt_new = dt_done/safety_factor; // by default, increase timestep a little
             };
         }else{ // adaptive_mode >= 2 (New adaptive timestepping method, default since January 2024)
-            double min_timescale2 = INFINITY;  // note factor of dt_done**2 not included
-            for(unsigned int i=0;i<Nreal;i++){
-                double a0i = 0; // (acceleration at beginning of timestep)^2
-                double y2 = 0;  // (accaleration at end of timestep)^2
-                double y3 = 0;  // (jerk * dt_done)^2
-                double y4 = 0;  // (snap * dt_done^2)^2
-                double y5 = 0;  // (crackle * dt_done^3)^2
-                for(unsigned int k=3*i;k<3*(i+1);k++) {
-                    a0i += a0[k]*a0[k];
-                    double tmp = a0[k] + b.p0[k] + b.p1[k] + b.p2[k] + b.p3[k] + b.p4[k] + b.p5[k] + b.p6[k];
-                    y2 += tmp*tmp;
-                    tmp = b.p0[k] + 2.* b.p1[k] + 3.* b.p2[k] + 4.* b.p3[k] + 5.* b.p4[k] + 6.* b.p5[k] + 7.* b.p6[k];
-                    y3 += tmp*tmp;
-                    tmp = 2.* b.p1[k] + 6.* b.p2[k] + 12.* b.p3[k] + 20.* b.p4[k] + 30.* b.p5[k] + 42.* b.p6[k];
-                    y4 += tmp*tmp;
-                    tmp = 6.* b.p2[k] + 24.* b.p3[k] + 60.* b.p4[k] + 120.* b.p5[k] + 210.* b.p6[k];
-                    y5 += tmp*tmp;
-                }
-                if (!isnormal(a0i)){
-                    // Skip particles which do not experience any acceleration or
-                    // have acceleration which is inf or Nan.
-                    continue;
-                }
-                double timescale2 = 0;
-                if (r->ri_ias15.adaptive_mode == REB_IAS15_PRS23){
-                    timescale2 = 2.*y2/(y3+sqrt(y4*y2)); // PRS23
-                }else if (r->ri_ias15.adaptive_mode == REB_IAS15_AARSETH85){
-                    timescale2 = (sqrt(y2*y4)+y3) / (sqrt(y3*y5)+y4); // A85
-                }
-
-                if (isnormal(timescale2) && timescale2<min_timescale2){
-                    min_timescale2 = timescale2;
-                }
-            }
+            double errors[3]={-INFINITY,0.,0.};
+            rows(&step,Nreal,split_tail,timescale_range,errors);
+            const double min_timescale2=-errors[0];
             if (isnormal(min_timescale2)){
                 // Numerical factor below is there to match timestep to that of adaptive_mode==REB_IAS15_GLOBAL and default epsilon
                 dt_new = sqrt(min_timescale2) * dt_done * sqrt7(r->ri_ias15.epsilon*5040.0);
@@ -680,27 +812,9 @@ static int reb_integrator_ias15_step_try(struct reb_simulation* r) {
         if (fabs(dt_new)<r->ri_ias15.min_dt) dt_new = copysign(r->ri_ias15.min_dt,dt_new);
 
         if (fabs(dt_new/dt_done) < safety_factor) { // New timestep is significantly smaller.
-                                                    // Reset particles
-            for(int k=0;k<N;++k) {
-                int mk = map[k];
-                particles[mk].x = x0[3*k+0]; // Set initial position
-                particles[mk].y = x0[3*k+1];
-                particles[mk].z = x0[3*k+2];
-
-                particles[mk].vx = v0[3*k+0];    // Set initial velocity
-                particles[mk].vy = v0[3*k+1];
-                particles[mk].vz = v0[3*k+2];
-
-                particles[mk].ax = a0[3*k+0];    // Set initial acceleration
-                particles[mk].ay = a0[3*k+1];
-                particles[mk].az = a0[3*k+2];
-            }
-            r->dt = dt_new;
-            if (r->dt_last_done!=0.){       // Do not predict next e/b values if this is the first time step.
-                double ratio = r->dt/r->dt_last_done;
-                predict_next_step(ratio, N3, er, br, e, b);
-            }
-
+            r->dt=dt_new;
+            step.retry=1;
+            rows(&step,N,split_tail,predict_range,scratch);
             return 0; // Step rejected. Do again. 
         }       
         if (fabs(dt_new/dt_done) > 1.0) {   // New timestep is larger.
@@ -719,28 +833,7 @@ static int reb_integrator_ias15_step_try(struct reb_simulation* r) {
     };
     int trajectory_stop = reb_simulation_trajectory_observe(r, &trajectory_step, 0);
 
-    // Find new position and velocity values at end of the sequence
-    for(int k=0;k<N3;++k) {
-        // Note: dt_done*dt_done is not precalculated to avoid 
-        //       biased round-off errors when a fixed timestep is used.
-        add_cs(&(x0[k]), &(csx[k]), b.p6[k]/72.*dt_done*dt_done);
-        add_cs(&(x0[k]), &(csx[k]), b.p5[k]/56.*dt_done*dt_done);
-        add_cs(&(x0[k]), &(csx[k]), b.p4[k]/42.*dt_done*dt_done);
-        add_cs(&(x0[k]), &(csx[k]), b.p3[k]/30.*dt_done*dt_done);
-        add_cs(&(x0[k]), &(csx[k]), b.p2[k]/20.*dt_done*dt_done);
-        add_cs(&(x0[k]), &(csx[k]), b.p1[k]/12.*dt_done*dt_done);
-        add_cs(&(x0[k]), &(csx[k]), b.p0[k]/6.*dt_done*dt_done);
-        add_cs(&(x0[k]), &(csx[k]), a0[k]/2.*dt_done*dt_done);
-        add_cs(&(x0[k]), &(csx[k]), v0[k]*dt_done);
-        add_cs(&(v0[k]), &(csv[k]), b.p6[k]/8.*dt_done);
-        add_cs(&(v0[k]), &(csv[k]), b.p5[k]/7.*dt_done);
-        add_cs(&(v0[k]), &(csv[k]), b.p4[k]/6.*dt_done);
-        add_cs(&(v0[k]), &(csv[k]), b.p3[k]/5.*dt_done);
-        add_cs(&(v0[k]), &(csv[k]), b.p2[k]/4.*dt_done);
-        add_cs(&(v0[k]), &(csv[k]), b.p1[k]/3.*dt_done);
-        add_cs(&(v0[k]), &(csv[k]), b.p0[k]/2.*dt_done);
-        add_cs(&(v0[k]), &(csv[k]), a0[k]*dt_done);
-    }
+    rows(&step,N,split_tail,finish_range,scratch);
 
     r->t += dt_done;
     r->dt_last_done = dt_done;
@@ -750,30 +843,16 @@ static int reb_integrator_ias15_step_try(struct reb_simulation* r) {
         reb_tools_megno_update(r, dY, dt_done);
     }
 
-    // Swap particle buffers
-    for(int k=0;k<N;++k) {
-        int mk = map[k];
-        particles[mk].x = x0[3*k+0]; // Set final position
-        particles[mk].y = x0[3*k+1];
-        particles[mk].z = x0[3*k+2];
-
-        particles[mk].vx = v0[3*k+0];    // Set final velocity
-        particles[mk].vy = v0[3*k+1];
-        particles[mk].vz = v0[3*k+2];
-    }
     trajectory_stop |= reb_simulation_trajectory_observe(r, &trajectory_step, 1);
     if (trajectory_stop) r->status = REB_STATUS_USER;
-    copybuffers(e,er,N3);
-    copybuffers(b,br,N3);       
-    double ratio = r->dt/dt_done;
-    predict_next_step(ratio, N3, e, b, e, b);
+    rows(&step,N,split_tail,predict_range,scratch);
     return 1; // Success.
 }
 
-static void predict_next_step(double ratio, int N3,  const struct reb_dpconst7 _e, const struct reb_dpconst7 _b, const struct reb_dpconst7 e, const struct reb_dpconst7 b){
+static void predict_next_step(double ratio, int first, int N3,  const struct reb_dpconst7 _e, const struct reb_dpconst7 _b, const struct reb_dpconst7 e, const struct reb_dpconst7 b){
     if (ratio>20.){
-        // Do not predict if stepsize increase is very large. 
-        for(int k=0;k<N3;++k) {
+        // Do not predict if stepsize increase is very large.
+        for(int k=first;k<N3;++k) {
             e.p0[k] = 0.; e.p1[k] = 0.; e.p2[k] = 0.; e.p3[k] = 0.; e.p4[k] = 0.; e.p5[k] = 0.; e.p6[k] = 0.;
             b.p0[k] = 0.; b.p1[k] = 0.; b.p2[k] = 0.; b.p3[k] = 0.; b.p4[k] = 0.; b.p5[k] = 0.; b.p6[k] = 0.;
         }
@@ -790,7 +869,7 @@ static void predict_next_step(double ratio, int N3,  const struct reb_dpconst7 _
         const double q6 = q3 * q3;
         const double q7 = q3 * q4;
 
-        for(int k=0;k<N3;++k) {
+        for(int k=first;k<N3;++k) {
             double be0 = _b.p0[k] - _e.p0[k];
             double be1 = _b.p1[k] - _e.p1[k];
             double be2 = _b.p2[k] - _e.p2[k];
@@ -819,8 +898,8 @@ static void predict_next_step(double ratio, int N3,  const struct reb_dpconst7 _
     }
 }
 
-static void copybuffers(const struct reb_dpconst7 _a, const struct reb_dpconst7 _b, int N3){
-    for (int i=0;i<N3;i++){ 
+static void copybuffers(const struct reb_dpconst7 _a, const struct reb_dpconst7 _b, int first, int N3){
+    for (int i=first;i<N3;i++){
         _b.p0[i] = _a.p0[i];
         _b.p1[i] = _a.p1[i];
         _b.p2[i] = _a.p2[i];
