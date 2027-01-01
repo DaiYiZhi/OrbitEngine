@@ -11,8 +11,9 @@ var folder := LineEdit.new()
 var track := LineEdit.new()
 var duration := LineEdit.new()
 var orbit_only:=CheckBox.new()
-const THREAD_COUNTS:=[0,1,2,3,4,6]
-var rail_threads:=OptionButton.new()
+const MAX_RAIL_THREADS:=1024
+var rail_threads:=LineEdit.new()
+var thread_label:Label
 var units := OptionButton.new()
 var summary: Label
 var heading: Label
@@ -62,9 +63,9 @@ func setup(owner_mod) -> void:
 		units.add_item(unit)
 	row.add_child(units)
 	ui.button(row,"重置本关",_reset)
-	for count in THREAD_COUNTS:
-		rail_threads.add_item(str(count))
-	rail_threads.tooltip_text="大型星历关卡的积分线程总数，包括主计算线程。自动档按船数选择，上限为 6。"
+	thread_label=ui.label(row,"积分线程")
+	rail_threads.custom_minimum_size.x=100
+	rail_threads.tooltip_text="可填 1 至 1024，包含主计算线程。留空或填 0 沿用 performance.json 中的设置。"
 	row.add_child(rail_threads)
 	orbit_only.text="仅轨道（无碰撞）　·　用于任务设计"
 	orbit_only.tooltip_text="实况不检测船体和天体接触。机动预览仍按选定范围复核。双船对接练习不可用。"
@@ -82,7 +83,7 @@ func setup(owner_mod) -> void:
 	picker.access=FileDialog.ACCESS_FILESYSTEM
 	picker.dir_selected.connect(func(path):folder.text=path;_describe())
 	picker.file_selected.connect(func(path):track.text=path;_describe())
-	for line in [folder,track,duration]:
+	for line in [folder,track,duration,rail_threads]:
 		line.text_changed.connect(func(_s):_describe())
 		line.text_submitted.connect(func(_s):_save())
 	units.item_selected.connect(func(_index):_describe())
@@ -114,7 +115,7 @@ func read_options() -> Dictionary:
 			if source.get("orbit_only") is bool and source.orbit_only:
 				entry.orbit_only=true
 			var threads=source.get("rail_threads",0)
-			if (threads is int or threads is float) and threads>0 and threads<=6 and threads==int(threads) and int(threads) in THREAD_COUNTS:
+			if (threads is int or threads is float) and threads>0 and threads<=MAX_RAIL_THREADS and threads==int(threads):
 				entry.rail_threads=int(threads)
 			if not entry.is_empty():
 				value.levels[id]=entry
@@ -142,16 +143,15 @@ func open(scene:Dictionary) -> void:
 	if scene.is_empty() or game.menu.busy:
 		return
 	level=scene
-	for i in THREAD_COUNTS.size():
-		var count: int = THREAD_COUNTS[i]
-		rail_threads.set_item_text(i,Catalog.t("线程　自动") if count==0 else Catalog.t("线程　%d")%count)
+	rail_threads.placeholder_text=Catalog.t("0 自动")
 	heading.text=Catalog.t(scene.title)+Catalog.t("  /  星历与时长")
 	folder.text=options.rail_dir
 	var saved:Dictionary=options.levels.get(scene.id,{})
 	orbit_only.disabled=scene.has("contact_pair") or not scene.has("orbit_only")
 	orbit_only.button_pressed=not orbit_only.disabled and saved.get("orbit_only",false)
 	rail_threads.visible=scene.has("rail_threads") and scene.get("count",0)>=256 and scene.get("rail","")!=""
-	rail_threads.select(maxi(0,THREAD_COUNTS.find(int(saved.get("rail_threads",0)))))
+	thread_label.visible=rail_threads.visible
+	rail_threads.text=str(int(saved.rail_threads)) if saved.has("rail_threads") else ""
 	track.text=saved.get("rail_path","")
 	var seconds:=float(saved.get("duration_s",0.))
 	units.select(0 if seconds==0. or fmod(seconds,86400.)==0. else (1 if fmod(seconds,3600.)==0. else 2))
@@ -166,7 +166,7 @@ func _reset() -> void:
 	track.clear()
 	duration.clear()
 	orbit_only.button_pressed=false
-	rail_threads.select(0)
+	rail_threads.clear()
 	units.select(0)
 	_describe()
 
@@ -213,6 +213,9 @@ func _describe() -> void:
 			issue=Catalog.t("模拟时长须为正数，留空可恢复默认。")
 		elif coverage>0. and seconds>coverage:
 			issue=Catalog.t("所选星历只覆盖 %s，请缩短模拟时长或更换文件。")%interval(coverage)
+	var threads:=rail_threads.text.strip_edges()
+	if rail_threads.visible and not threads.is_empty() and (threads.length()>4 or not threads.is_valid_int() or threads.to_int()<0 or threads.to_int()>MAX_RAIL_THREADS):
+		issue=Catalog.t("积分线程数请填 0 至 %d 的整数。")%MAX_RAIL_THREADS
 	summary.text=note+Catalog.t("\n可用范围  ")+interval(coverage)+Catalog.t("    ·    达到设定时长后自动暂停")
 	if issue=="" and level.has("contact_pair"):
 		error.text=Catalog.t("本关保持局部自由漂移，星历只提供天体背景。")
@@ -230,8 +233,8 @@ func _save() -> void:
 	var entry:={}
 	if orbit_only.button_pressed and not orbit_only.disabled:
 		entry.orbit_only=true
-	if rail_threads.visible and rail_threads.selected>0:
-		entry.rail_threads=THREAD_COUNTS[rail_threads.selected]
+	if rail_threads.visible and rail_threads.text.to_int()>0:
+		entry.rail_threads=rail_threads.text.to_int()
 	var path:=track.text.strip_edges()
 	if path!="":
 		entry.rail_path=path

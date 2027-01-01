@@ -48,6 +48,7 @@ struct Forecast::Impl {
     const double begin,end;
     double slice;
     std::size_t intervals,index=0,primary=0;
+    const std::size_t page_bytes;
     std::vector<BodySpec> bodies;
     std::vector<std::size_t> slots,parents;
     std::vector<std::string> ids;
@@ -60,9 +61,10 @@ struct Forecast::Impl {
     double next_sample=std::numeric_limits<double>::infinity();
     Host world;
 
-    Impl(const Host& h,const Craft& c,double seconds,std::size_t n,const std::vector<Node>& scheduled,bool adaptive,Sampler sampler)
+    Impl(const Host& h,const Craft& c,double seconds,std::size_t n,const std::vector<Node>& scheduled,bool adaptive,
+         Sampler sampler,std::size_t budget)
         : craft(c),revision(h.revision()),begin(h.time_s()),end(begin+seconds),slice(h.passive()?120.:.25),
-          intervals(n),bodies(h.specification()),world(display_world(h)) {
+          intervals(n),page_bytes(budget),bodies(h.specification()),world(display_world(h)) {
         require(n>0 && std::isfinite(end) && begin+seconds/n>begin,"Unrepresentable forecast sampling interval");
         sampled=begin;
         if (h.passive() && sampler && bodies.size()>=128) dense=sampler;
@@ -138,8 +140,8 @@ struct Forecast::Impl {
 };
 
 Forecast::Forecast(const Host& host,const Craft& c,double seconds,std::size_t intervals,
-                   const std::vector<Node>& scheduled,bool adaptive,Sampler sampler)
-    :impl_(std::make_unique<Impl>(host,c,seconds,intervals,scheduled,adaptive,sampler)) { validate(host); }
+                   const std::vector<Node>& scheduled,bool adaptive,Sampler sampler,std::size_t page_bytes)
+    :impl_(std::make_unique<Impl>(host,c,seconds,intervals,scheduled,adaptive,sampler,page_bytes)) { validate(host); }
 Forecast::~Forecast()=default;
 bool Forecast::done() const { return impl_->index>impl_->intervals; }
 double Forecast::progress() const {
@@ -196,7 +198,10 @@ ForecastPage Forecast::block(const std::atomic<bool>& stop) {
     auto& p=*impl_;
     ForecastPage page;
     const auto width=p.slots.size();
-    const auto capacity=std::clamp<std::size_t>(49152/width,1,256);
+    // Keep each epoch intact. A column contains eight doubles and may
+    // also need one gap index. Paging changes no sampling instants.
+    const auto epoch_bytes=sizeof(double)+width*(8*sizeof(double)+sizeof(std::uint32_t));
+    const auto capacity=std::clamp<std::size_t>(p.page_bytes/epoch_bytes,1,256);
     const auto deadline=Clock::now()+std::chrono::milliseconds(180);
     struct Point { Row row; double mass; };
     std::vector<Point> columns(width*capacity);

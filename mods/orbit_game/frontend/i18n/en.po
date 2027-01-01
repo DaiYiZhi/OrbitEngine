@@ -168,6 +168,44 @@ msgstr "Preview and confirm the fleet maneuver, then watch the burn count and fu
 msgid "所有船持续推力至关机，滑行 2 秒后核对耗油和物理步耗时。"
 msgstr "Burn until cutoff, coast for 2 seconds and check fuel use and physics step time."
 
+# levels/stress-cislunar.json
+
+msgid "地月系 · 5000 艘重度压力测试"
+msgstr "Earth–Moon · 5,000 ships"
+
+msgid "3800 艘绕地，1200 艘绕月。八层轨道随机错开，含顺行、极轨附近和逆行飞船。开局自由滑行。"
+msgstr "3,800 ships orbit Earth and 1,200 orbit the Moon. All start coasting in eight bands with randomized prograde, near-polar and retrograde orbits."
+
+msgid "近地低轨"
+msgstr "Low Earth orbit"
+
+msgid "地球中轨"
+msgstr "Medium Earth orbit"
+
+msgid "地球同步高度带"
+msgstr "Near geosynchronous altitude"
+
+msgid "地球高轨"
+msgstr "High Earth orbit"
+
+msgid "地月空间远地轨道"
+msgstr "Distant Earth orbit"
+
+msgid "近月低轨"
+msgstr "Low lunar orbit"
+
+msgid "月球中轨"
+msgstr "Medium lunar orbit"
+
+msgid "月球高轨"
+msgstr "High lunar orbit"
+
+msgid "拉远视角查看地月全景，或在名册中选中 SC-3801 查看月球低轨。"
+msgstr "Zoom out to see Earth and the Moon, or select SC-3801 in the roster to explore low lunar orbit."
+
+msgid "暂停后预测全部飞船，观察全队轨迹。继续运行可对比实况推进速度。"
+msgstr "Pause and forecast all ships to see their paths. Resume to compare the live simulation speed."
+
 # classic/mint.json
 
 msgid "飞行任务"
@@ -1913,14 +1951,23 @@ msgstr "Blank for default duration"
 msgid "重置本关"
 msgstr "Reset scenario"
 
-msgid "线程　自动"
-msgstr "Threads · Auto"
+msgid "积分线程"
+msgstr "Integration threads"
 
-msgid "线程　%d"
-msgstr "Threads · %d"
+msgid "0 自动"
+msgstr "0 Auto"
 
-msgid "大型星历关卡的积分线程总数，包括主计算线程。自动档按船数选择，上限为 6。"
-msgstr "Total integration threads for large ephemeris scenarios, including the main worker. Auto selects up to 6 based on ship count."
+msgid "可填 1 至 1024，包含主计算线程。留空或填 0 沿用 performance.json 中的设置。"
+msgstr "Enter 1 to 1024, including the calling thread. Leave blank or enter 0 to use the setting in performance.json."
+
+msgid "积分线程数请填 0 至 %d 的整数。"
+msgstr "Enter an integer from 0 to %d for integration threads."
+
+msgid "物体目录或状态超出单帧预算，请增大 performance.json 中的 frame_mib。"
+msgstr "The catalog or state exceeds the frame budget. Increase frame_mib in performance.json."
+
+msgid "飞船状态超出单帧预算，请增大 performance.json 中的 frame_mib。"
+msgstr "The ship states exceed the frame budget. Increase frame_mib in performance.json."
 
 msgid "仅轨道（无碰撞）　·　用于任务设计"
 msgstr "Orbit only (no collisions) · Mission design"

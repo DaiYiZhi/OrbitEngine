@@ -30,6 +30,7 @@ struct ContactQuery {
 };
 enum class Ias15Step { Default, Global };
 enum class GravityBackend { Reference, Direct, OpenCL, CUDA };
+inline constexpr std::uint32_t max_gravity_threads=1024; // Rail and Direct, including the caller
 
 struct Origin {
     double epoch_s{};

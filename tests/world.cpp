@@ -274,6 +274,8 @@ void batches() {
     },&stop)==3);
     CHECK(WorldBatch::fork(point,11,config,[](auto,auto&){CHECK(false);},&stop)==0);
     rejects([&]{WorldBatch::concurrency(1,{1,1,0});});
+    CHECK(WorldBatch::concurrency(1,{1,1,1024})==1);
+    rejects([&]{WorldBatch::concurrency(1,{1,1,1025});});
     rejects([&]{WorldBatch::fork({},1,config,[](auto,auto&){});});
     std::atomic<int> active{};
     bool failed=false;

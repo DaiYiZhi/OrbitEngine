@@ -86,11 +86,13 @@ A Viewer panel can usually use `api.status("sunlight")`. Viewer already manages 
 
 Both sequence spaces start at positive integers. The prefixes `control-` and `query-` are reserved. A setpoint can wait behind a pending state frame. A second pending setpoint may be rejected with `control_pending`. Coalesce replaceable targets at the client. Keep explicit confirmation on the ordinary command path.
 
-Ordinary receipts are bounded by 4,096 entries or 64 MiB. A pause-only timing command remains available at saturation. A state frame is normally sent after roughly 400 ms of seek work and on pause, failure or completion. The exact cadence depends on the cost of an application batch.
+Ordinary receipts default to 4,096 entries or 64 MiB. A pause-only timing command remains available at saturation. A state frame is normally sent after roughly 400 ms of seek work and on pause, failure or completion. The exact cadence depends on the cost of an application batch.
 
 ## Binary layout
 
-All sizes and offsets are in bytes. Integers and FP64 values use little-endian order. The JSON is UTF-8. Check lengths and offsets before allocating or consuming payloads. The limit is 8 MiB per server frame, 256 KiB per client text message and 4,096 bodies in the desktop catalog.
+All sizes and offsets are in bytes. Integers and FP64 values use little-endian order. The JSON is UTF-8. Check lengths and offsets before allocating or consuming payloads. Defaults are 8 MiB per server frame and 256 KiB per client text message. Each `body.spawn` consumes a command receipt. Applications can replace the entire catalog in one operation. Ensure the serialized catalog and each state frame fit separately, including ephemeris bodies. Older clients may reject catalogs above 4,096 or 8,192 rows.
+
+The optional `--performance FILE` argument selects a local JSON file at startup. The `transport` object accepts integers `frame_mib` (1–128), `request_kib` (1–16384), `receipt_mib` (1–1024), and `receipt_count` (1–1000000). The private readiness line advertises `frame_bytes` and `request_bytes`. Only the selected application's entry in `applications` is passed to its optional [DesktopSettings](../include/orbit/application.hpp) extension. The callback checks a candidate catalog on the session thread before a replacement. Never use it from another thread or after the session ends. The application ABI and frame formats are unchanged.
 
 | Field | Kinematic frame | Query reply |
 |---|---|---|

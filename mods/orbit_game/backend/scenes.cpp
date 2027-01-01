@@ -64,7 +64,7 @@ bool flag(const Json& doc,const std::string& key,bool fallback=false) {
     return kind=='t';
 }
 
-int integer(const Json& value,int limit=100000) {
+int integer(const Json& value,int limit=std::numeric_limits<int>::max()) {
     const auto x=value.numeric();
     require(value.integer && x>=0 && x<=limit,"Invalid scenario integer");
     return static_cast<int>(x);
@@ -163,8 +163,8 @@ SceneInfo describe(const Json& doc) {
     scene.primary=doc.at("primary").string();
     scene.reference=text(doc,"reference",scene.primary);
     scene.states=doc.at("source").string()=="states";
-    scene.count=scene.states?static_cast<int>(doc.at("ships").array.size()):integer(doc.at("count"),10000);
-    require(scene.count>0 && scene.count<=10000,"Invalid flight level size");
+    scene.count=scene.states?static_cast<int>(doc.at("ships").array.size()):integer(doc.at("count"));
+    require(scene.count>0,"Invalid flight level size");
     scene.fit_hulls=flag(doc,"fit_hulls");
     scene.allow_ship_selection=flag(doc,"allow_ship_selection",true);
     scene.allow_personal_ships=flag(doc,"allow_personal_ships");
@@ -215,7 +215,7 @@ SceneInfo describe(const Json& doc) {
         scene.goals.push_back(goal.string());
     if (has(doc,"regions")) for (const auto& region:doc.at("regions").array) {
         const auto name=region.at("primary").string();
-        scene.regions.push_back({name,text(region,"label",name),integer(region.at("count"))});
+        scene.regions.push_back({name,text(region,"label",name),integer(region.at("count"),scene.count)});
     }
     if (has(doc,"duration_s")) scene.duration_s=doc.at("duration_s").numeric();
     scene.available=true;
@@ -584,11 +584,11 @@ void orbits(Deployment& d, const Json& doc, const std::string& pilot, const std:
     auto region=[&](const Json& options) {
         const auto primary=options.at("primary").string();
         const auto& center=primaries.at(primary);
-        const auto count=integer(options.at("count"),10000);
+        const auto count=integer(options.at("count"),d.scene.count);
         const auto heights=vector_of<2>(options.at("altitude_range_km"));
         const int first=static_cast<int>(d.bodies.size())+1;
         const int paired=pair && first==1?2:0;
-        require(count>=paired && count>0 && first+count-1<=d.scene.count &&
+        require(count>=paired && count>0 && count<=d.scene.count-first+1 &&
                 center.mu>0 && center.radius>0 && heights[0]>0 && heights[1]>=heights[0],
                 "Invalid orbital region");
         std::vector<double> shells;
@@ -648,8 +648,8 @@ void orbits(Deployment& d, const Json& doc, const std::string& pilot, const std:
         if (const char* value=std::getenv("ORBIT_RAIL_THREADS"); value && *value) {
             const auto end=value+std::char_traits<char>::length(value);
             const auto parsed=std::from_chars(value,end,threads);
-            require(parsed.ec==std::errc{} && parsed.ptr==end && threads>=1 && threads<=64,
-                    "ORBIT_RAIL_THREADS must be an integer from 1 to 64");
+            require(parsed.ec==std::errc{} && parsed.ptr==end && threads>=1 && threads<=max_gravity_threads,
+                    "ORBIT_RAIL_THREADS must be an integer from 1 to "+std::to_string(max_gravity_threads));
         } else if (!threads) {
             // Bound synchronization overhead on modest fleets. Include the
             // owner in the count and leave capacity for the Viewer and Jolt.
@@ -714,7 +714,11 @@ void Scenes::configure(SceneInfo& scene,WorldSpec& spec,const FlightSettings& se
     const auto& selected=it==settings.levels.end()?defaults:it->second;
     require(!scene.contact_pair || !selected.orbit_only,"双船对接练习需要检测碰撞。");
     scene.orbit_only=selected.orbit_only;
-    scene.rail_threads=selected.rail_threads;
+    // Avoid expanding impossible generated counts. Even the shortest KIN
+    // payload needs six FP64 coordinates per ship, before any metadata.
+    require(settings.frame_bytes>=24 && std::size_t(scene.count)<=(settings.frame_bytes-24)/sizeof(Row),
+            "飞船状态超出单帧预算，请增大 performance.json 中的 frame_mib。");
+    scene.rail_threads=selected.rail_threads ? selected.rail_threads : settings.default_rail_threads;
     scene.default_rail=scene.rail;
     scene.default_coverage_s=scene.coverage_s;
     if (selected.duration_s!=0.) scene.duration_s=selected.duration_s;
@@ -772,7 +776,7 @@ std::vector<SceneInfo> Scenes::list(const FlightSettings& settings) const {
             catch (const std::invalid_argument& error) { info.available=false; info.reason=error.what(); }
             // Match the seeded altitude draws used by orbits() without
             // opening any large ephemeris just to display the menu.
-            if (!info.states && info.regions.empty()) {
+            if (info.available && !info.states && info.regions.empty()) {
                 Random random(static_cast<std::uint32_t>(integer(doc.at("seed"),2147483647)));
                 const auto range=vector_of<2>(doc.at("altitude_range_km"));
                 for (int i=0;i<info.count;++i) {

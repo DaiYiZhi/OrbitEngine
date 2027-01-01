@@ -15,13 +15,17 @@ func _init(dry:float,session:String):
 	dry_kg=dry
 	instance=session
 
-func start(packet:Dictionary,anchor:String) -> bool:
+func start(packet:Dictionary,anchor:String,slots:Dictionary) -> bool:
 	if _job!=-1 or not valid:
 		return false
 	if cursor==-1:
-		columns=packet.get("columns",[])
-		if columns.is_empty() or columns[0]!=anchor:
+		var ids=packet.get("columns")
+		if not ids is Array or ids.is_empty() or ids[0]!=anchor or ids.size()>slots.size():
 			return false
+		for id in ids:
+			if not id is String or not slots.has(id):
+				return false
+		columns=ids
 		cursor=int(packet.cursor)
 	elif packet.has("columns") or packet.cursor!=cursor:
 		return false
@@ -51,7 +55,7 @@ func _collect(page:Dictionary) -> void:
 	var gaps:=int(page.gaps)
 	var size:=n*8
 	var start:=times.size()
-	if n<1 or n>256 or width>4096 or gaps<0 or gaps>width*n or raw.size()!=(1+8*width)*size+gaps*4:
+	if n<1 or n>256 or gaps<0 or gaps>width*n or raw.size()!=(1+8*width)*size+gaps*4:
 		valid=false
 		return
 	var grid:=raw.slice(0,size).to_float64_array()

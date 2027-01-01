@@ -51,7 +51,7 @@ KIN2 的前 8 字节为 `TOG_KIN2`，24 字节前缀的其余布局、对齐、�
 
 - `control_stream=1` 允许时钟设定和应用明确批准的高频设定值使用独立序号。每次传入递增正整数 `control_sequence=N` 和 `request_id=control-N`。只保留最后一条回执，同号相同内容重放回执，旧号拒绝。姿控目标可等待上一帧确认后生效。机动确认、编队提交和其他普通命令继续使用持久回执表。表满后仍允许只含暂停意图的时钟命令。
 - `seek_reports=1` 允许发起 `runtime_timing` 的 `until_s` 请求时也传入 `seek_reports=1`。长步进途中可以收到轻量 `seek_progress`，其中 `t` 只供进度提示，不能据此移动物体或生成接触。约每 400 毫秒的计算窗口之后，以及暂停、到达和失败时，均发布完整 KIN1 并等待帧确认。
-- `query_blocks=1` 允许 `app.query` 设置 `accept_block=true`。应用可返回单帧二进制回执。前 8 字节为 `TOG_QRY1`，接两个小端 uint32，分别为 JSON 头长度和按 8 字节对齐的数据偏移。JSON 是标准 `command_ack`。Viewer 检查会话、目录、请求和长度，再把载荷交给应用。只有进度时仍用普通 JSON 回执。单帧上限仍为 8 MiB。
+- `query_blocks=1` 允许 `app.query` 设置 `accept_block=true`。应用可返回单帧二进制回执。前 8 字节为 `TOG_QRY1`，接两个小端 uint32，分别为 JSON 头长度和按 8 字节对齐的数据偏移。JSON 是标准 `command_ack`。Viewer 检查会话、目录、请求和长度，再把载荷交给应用。只有进度时仍用普通 JSON 回执。单帧上限默认 8 MiB。
 
 OrbitGame 的分页预测用 `packed=1` 标识块。首个回执给出 `columns`，首列为预测锚点。每块先给 `count` 个 FP64 时刻，再按物体逐列存放 `count` 行 FP64 的 `t,x,y,z,vx,vy,vz` 和 `count` 个 FP64 质量。末尾的 `gaps` 个 uint32 表示不可插值区间的右端，索引为本页时刻行号乘列数加列号。节点与脉冲元数据独立于状态列。由单个后台分支顺序生产，最多排队两块，切换会话或取消时丢弃未交付的结果。
 
@@ -89,7 +89,15 @@ KIN1 保持小端 24 字节前缀。前 8 字节是 `TOG_KIN1`，其后依次是
 
 每条命令可附带 `basis_frame_sequence`、`basis_context_revision`、`metadata_revision` 校验操作依据。服务先返回 `command_ack`，再按顺序发出 `flight.event`，目录有变化时发送新 `init`，最后发送完整 KIN1。失败时检查 `ok` 和实际返回的时刻。一次请求跨多个物理窗口，失败前已成功提交的时间仍然有效。模块事件通过 `event.channel.source` 和 `event.channel.name` 标识来源。
 
-请求号必须在会话内唯一。用同一请求号逐字节重发相同命令时，服务只返回首次回执，不再次执行，也不重新发帧。同号不同内容返回 `request_conflict`。被拒绝的命令如需更正后重试，应使用新请求号。会话最多保留 4,096 个命令回执，满后拒绝新命令。最多 4,096 个物体。单条客户端文本消息上限 256 KiB，单个服务器帧上限 8 MiB。WebSocket 客户端必须掩码，支持文本分片、ping 和 pong，不协商压缩。
+请求号必须在会话内唯一。用同一请求号逐字节重发相同命令时，服务只返回首次回执，不再次执行，也不重新发帧。同号不同内容返回 `request_conflict`。被拒绝的命令如需更正后重试，应使用新请求号。会话默认最多保留 4,096 个命令回执，满后拒绝新普通命令。单条客户端文本消息默认上限 256 KiB，单个服务器帧默认上限 8 MiB。WebSocket 客户端必须掩码，支持文本分片、ping 和 pong，不协商压缩。
+
+物体目录和命令回执分别计量。空世界每次 `body.spawn` 只增加一行，已经受普通命令回执预算约束。旧版还会按相同数字拒绝向应用提供的大目录追加一行。现在按应用权限、宿主校验和实际传输预算处理，整批替换目录也不按命令数限行。应用应在替换前确认 `init` 和状态能分别装入单帧。旧客户端可能拒绝超过 4,096 或 8,192 行的目录。独立 [协议测试](../tests/protocol.cpp) 检查创建、重放和回执耗尽时的拒绝行为。
+
+### 启动时配置传输预算
+
+此前应用无法改变套接字收发预算，或在替换世界前让服务端核对新目录的序列化大小。单独改客户端缓冲区仍会触发服务端拒绝。现在可通过 `--performance <JSON 文件>` 设置本次进程的预算，未指定时使用上文默认值。配置只在启动时读取，本地客户端请求不能更改。启动就绪行中的 `frame_bytes` 和 `request_bytes` 供客户端在连接前设置缓冲区。旧客户端应搭配默认预算。
+
+`transport` 下的整数选项为 `frame_mib`（1–128）、`request_kib`（1–16384）、`receipt_mib`（1–1024）、`receipt_count`（1–1000000）。`applications` 下只传递当前应用 ID 对应的非负整数选项。实现可选 `DesktopSettings` 的应用在每个会话开始时获得配置和只读目录检查函数。检查仅在该会话的命令线程中调用，使用候选 Host 和按稳定 ID 生成的展示信息，失败时应用保留旧世界。未实现接口的应用继续使用原接口。独立协议用例使用无应用的服务端验证自定义请求长度与回执边界。
 
 这是可信本机实验接口。原生包以服务进程权限执行。无访问控制的远端转发、任意第三方脚本和网页不应取得会话密钥。
 
@@ -97,7 +105,7 @@ KIN1 保持小端 24 字节前缀。前 8 字节是 `TOG_KIN1`，其后依次是
 
 支持分批读取的应用可用 `app.query` 返回只读数据。请求必须带当前目录版本、递增的正整数 `query_sequence` 和对应的 `request_id`（如 `query-1`）。该前缀专用于只读请求。应用需明确允许查询的 `verb`。查询仅回复 `command_ack`，不会追加物理帧或占用修改命令的回执空间。重复或过期序号会被拒绝。官方应用的 `forecast` 和 `ephemeris` 支持 `paged=true`。当 `more=true` 时用 `forecast.next` 与返回的 `cursor` 取下一批，或用 `forecast.cancel` 丢弃分支。计算中可能只返回 `progress` 与游标信息。
 
-`init.application` 为空字符串或当前应用 ID。存在应用时，每条命令都必须带当前 `metadata_revision`。应用命令格式示例见下方。处理时保留请求号、帧信用和回执去重。累计回执达到 64 MiB 后也会拒绝新命令。前端应保持会话有界。
+`init.application` 为空字符串或当前应用 ID。存在应用时，每条命令都必须带当前 `metadata_revision`。应用命令格式示例见下方。处理时保留请求号、帧信用和回执去重。累计回执达到字节预算（默认 64 MiB）后也会拒绝新普通命令。前端应保持会话有界。
 
 ```json
 {"type":"command","stream_instance_id":"<session>","request_id":"load-1","metadata_revision":1,"command":"app.command","verb":"load","args":{"level":"ferry"}}

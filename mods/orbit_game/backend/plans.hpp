@@ -183,7 +183,8 @@ class Forecast {
 public:
     using Sampler=bool (orbit::Host::*)(double,double,std::vector<orbit::Row>&,std::vector<double>&);
     Forecast(const orbit::Host&,const Craft&,double horizon_s,std::size_t intervals,
-             const std::vector<Node>& scheduled={},bool adaptive=false,Sampler sampler=nullptr);
+             const std::vector<Node>& scheduled={},bool adaptive=false,Sampler sampler=nullptr,
+             std::size_t page_bytes=3u<<20);
     ~Forecast();
     std::vector<Sample> next();
     ForecastPage block(const std::atomic<bool>& stop);

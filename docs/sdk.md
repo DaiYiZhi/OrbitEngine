@@ -23,7 +23,7 @@ const auto done = orbit::WorldBatch::fork(point, results.size(), limits,
     }, &stop);
 ```
 
-- `BatchOptions{workers, cpu_budget, threads_per_world}` 依次限制并发世界数、整批可使用的计算线程数、每场积分线程数。前两个 0 表示自动。第三项默认 1，允许 1～64。CPU 预算包含调用者。Linux 优先读取调用线程的 CPU 亲和性，其他情况参考逻辑处理器数量。另有 CPU 配额或同时运行多个批次时请显式划分预算。Jolt 子进程和调用方额外创建的线程需要另留资源。
+- `BatchOptions{workers, cpu_budget, threads_per_world}` 依次限制并发世界数、整批可使用的计算线程数、每场积分线程数。前两个 0 表示自动。第三项默认 1，允许 1～1024。CPU 预算包含调用者。Linux 优先读取调用线程的 CPU 亲和性，其他情况参考逻辑处理器数量。另有 CPU 配额或同时运行多个批次时请显式划分预算。Jolt 子进程和调用方额外创建的线程需要另留资源。
 - `WorldBatch::concurrency(count, limits)` 返回本次最大并发数。线程在一次调用内复用，完成后动态领取下一个任务。每次 `fork` 任务都使用独立分支，保持检查点的输入、接触策略和精度，积分线程数还受原世界设置限制。
 - 如需不同初态或独立 Host 会话，可调用 `WorldBatch::run(count, limits, fn, &stop)`。回调 `fn(index, slot, lanes)` 在同一批中每个 slot 只属于一个工作线程。按 index 写入预先分配的不同结果行。由调用方将 lanes 用作每个世界的线程上限。使用插件时需要从 Host 检查点分叉，不能把同一个可变实例交给多个任务。
 - stop 是可选的只读原子标志。停止后不再领取新任务，已经领取的任务仍须结束，长任务可自行检查标志。正常返回已完成的任务数。出现异常后停止派发，所有线程退出后重抛首次记录的异常，不回滚已写入的外部结果。回调不得保留分支引用或跨世界复用句柄。

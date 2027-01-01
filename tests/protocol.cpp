@@ -62,7 +62,8 @@ struct Server {
     pid_t pid;
     int port = 0;
     std::string key;
-    Server(const char* program, const std::string& root, bool all = false,const std::string& game = {}) {
+    Server(const char* program, const std::string& root, bool all = false,const std::string& game = {},
+           const std::string& performance = {}) {
         const auto sunlight = root+"/sunlight";
         const auto attitude = root+"/attitude";
         const auto propulsion = root+"/propulsion";
@@ -73,7 +74,8 @@ struct Server {
         check(pid >= 0, "Fork server");
         if (!pid) {
             if (::dup2(output.fd, STDOUT_FILENO) < 0) _exit(126);
-            if (root.empty()) ::execl(program, program, static_cast<char*>(nullptr));
+            if (!performance.empty()) ::execl(program,program,"--performance",performance.c_str(),static_cast<char*>(nullptr));
+            else if (root.empty()) ::execl(program, program, static_cast<char*>(nullptr));
             else if (!game.empty()) ::execl(program,program,"--application",game.c_str(),"--mod",sunlight.c_str(),
                                   "--mod",propulsion.c_str(),"--allow-disable",static_cast<char*>(nullptr));
             else if (all) ::execl(program, program, "--mod", sunlight.c_str(), "--mod", propulsion.c_str(),
@@ -253,6 +255,27 @@ struct Client {
         return item;
     }
 };
+
+void configured_budgets(const char* program) {
+    char path[]="/tmp/orbit-limits-XXXXXX";
+    Descriptor file(::mkstemp(path));
+    struct Cleanup { const char* path; ~Cleanup(){ ::unlink(path); } } cleanup{path};
+    const std::string config=R"({"transport":{"request_kib":1,"frame_mib":2,"receipt_count":1}})";
+    check(::write(file.fd,config.data(),config.size())==ssize_t(config.size()),"Write transport settings");
+    Server server(program,{},false,{},path);
+    Client c(server);
+    c.authenticate(server);
+    const auto create=c.command("first","body.spawn",R"(,"body":{"id":"first"})");
+    c.ack(create);
+    c.event("body.created");
+    c.init(1);
+    c.state(1);
+    c.ack(create);
+    const auto result=c.ack(c.command("second","body.spawn",R"(,"body":{"id":"second"})"),false);
+    check(result.at("error").string()=="request_limit","Receipt budget ignored");
+    c.packet(std::string(1025,' '));
+    c.closed(1009);
+}
 
 void binary_stream(const char* program,const std::string& root) {
     Server server(program,root);
@@ -576,6 +599,7 @@ int main(int argc, char** argv) {
 #else
         check(argc==3,"Unexpected application selector");
 #endif
+        configured_budgets(argv[1]);
         binary_stream(argv[1],argv[2]);
         private_world(argv[1]);
         with_mod(argv[1],argv[2]);

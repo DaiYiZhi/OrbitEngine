@@ -66,7 +66,7 @@ The ID must equal the file stem and use lowercase ASCII letters, digits and hyph
 | `contact_pair` | [Docking](levels/docking.json) | Two constant-mass ships with compatible ports and a local lock policy. Keep ship selection disabled. |
 | `transfer`, `rendezvous`, `benchmark` | [Expedition](levels/expedition.json), [torch](levels/torch.json), [fleet burn](levels/stress-burn.json) | Set defaults for a panel or a specific exercise. A transfer preset does not authorize a maneuver. |
 
-The desktop protocol limits the catalog to **4,096 bodies including ephemeris bodies**. The level parser's larger count limit does not increase that desktop capacity.
+The [5,000-ship Earth–Moon scenario](levels/stress-cislunar.json) uses eight altitude bands and a fixed seed. Use the matching Viewer. Older clients may reject catalogs above 4,096 or 8,192 rows. The bundled server checks that the catalog and initial state each fit the frame budget before replacing a flight. In the launcher's optional `performance.json`, `applications.orbit_game` accepts `rail_threads` (0 for automatic, 1–1024 for large Rail scenes), `planner_workers` (0 for automatic, 1–256) and `forecast_page_kib` (default 3072). Explicit scene and search settings override these defaults.
 
 ### Choose an ephemeris
 

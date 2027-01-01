@@ -101,9 +101,60 @@ func _mass() -> float:
 	return float(host.header.mass_kg[i])
 
 
+func _cislunar() -> bool:
+	var menu=game.menu
+	for i in menu.scenes.size():
+		if menu.scenes[i].id=="stress-cislunar":
+			menu.options[i].pressed.emit()
+			break
+	if not _check(menu.scenes[menu.index].id=="stress-cislunar" and not menu.start.disabled,"Cislunar menu entry"):
+		return false
+	var panel=game.settings
+	panel.open(menu.scenes[menu.index])
+	panel.rail_threads.text="1025"
+	panel._describe()
+	if not _check(panel.save.disabled,"Accepted too many Rail threads"):
+		return false
+	panel.rail_threads.text="1024"
+	panel._describe()
+	if not _check(not panel.save.disabled,"Rejected maximum Rail threads"):
+		return false
+	panel.hide()
+	menu.start.pressed.emit()
+	if not await _settle("cislunar launch"):
+		return false
+	var model=game.ui.model
+	if not _check(host.paused and host.time_s==0. and model.ships.size()==5000 and
+			host.body("SC-3800").tags.primary=="earth" and host.body("SC-3801").tags.primary=="moon" and
+			host.body("SC-5000").tags.primary=="moon","Missing live cislunar rows"):
+		return false
+	var initial:PackedFloat64Array=host.rows
+	game.forecast_seconds=60.
+	game.forecast_intervals=0
+	if not await _request(game.forecast(game.ForecastScope.ALL),"cislunar fleet forecast"):
+		return false
+	if not _check(host.time_s==0. and host.paused and host.rows==initial and
+			model.future.paths.size()==host.bodies.size() and model.times.size()>=97,"Cislunar forecast coverage"):
+		return false
+	for id in model.ships:
+		if not _check(model.future.covers(id,60.) and model.future.paths[id].a.size()==7*model.times.size(),
+				"Missing cislunar forecast for "+id):
+			return false
+	print("CISLUNAR ships=",model.ships.size()," bodies=",host.bodies.size(),
+		" paths=",model.future.paths.size()," samples=",model.times.size(),
+		" rail_threads=",game.level.rail_threads," planner_workers=",game.level.planning.auto_workers)
+	var last:=int(host.body("SC-5000").idx)*6
+	if not await _request(game.step_seconds(1.),"cislunar step"):
+		return false
+	return _check(host.time_s==1. and model.ships.size()==5000 and host.rows.slice(last,last+3)!=initial.slice(last,last+3),
+		"Missing live motion at the end of the catalog")
+
+
 func _scenario(scenario:String) -> bool:
 	if not await _settle("scenario catalog"):
 		return false
+	if scenario=="stress-cislunar":
+		return await _cislunar()
 	if scenario=="combat":
 		return await _combat()
 	if scenario in ["absent","incomplete"]:

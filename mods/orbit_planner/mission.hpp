@@ -124,7 +124,7 @@ Solution solve(const Request& request, const std::function<void()>& budget,
 using Shooter = std::function<Solution(const DepartureState&)>;
 using Publish = std::function<void()>;
 using Attempt = std::function<Publish(const Shooter&,const Checkpoint&)>;
-constexpr std::size_t max_workers=16;
+constexpr std::size_t max_workers=256;
 std::size_t search_workers(std::size_t requested);
 void solve_parallel(const Request&,const Checkpoint&,const Attempt&);
 } // namespace orbit_planner

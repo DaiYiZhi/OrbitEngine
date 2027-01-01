@@ -20,7 +20,7 @@ int main(int argc,char** argv) {
             return static_cast<unsigned>(value);
         };
         const auto jobs=number(argv[3],1000000), ships=number(argv[4],40000);
-        BatchOptions options{number(argv[5],1000000),0,number(argv[6],64)};
+        BatchOptions options{number(argv[5],1000000),0,number(argv[6],max_gravity_threads)};
         if (!jobs || !ships) throw std::invalid_argument("Expected jobs and ships");
         WorldSpec spec;
         spec.mode=Mode::Rail;

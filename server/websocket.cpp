@@ -315,7 +315,7 @@ void Socket::upgrade() {
 }
 
 void Socket::send(unsigned opcode, std::string_view data) {
-    if (data.size() > max_response) throw std::length_error("Oversize response");
+    if (data.size() > limits_.frame_bytes) throw std::length_error("Oversize response");
     std::string header(1, static_cast<char>(0x80 | opcode));
     if (data.size() < 126) header += static_cast<char>(data.size());
     else {
@@ -370,7 +370,7 @@ std::optional<std::string> Socket::receive(Clock::time_point deadline) {
             }
             if (n < 126 || (tag == 127 && (n < 65536 || (n >> 63)))) fail(1002);
         }
-        if (n > max_request || (opcode < 8 && message.size()+n > max_request)) fail(1009);
+        if (n > limits_.request_bytes || (opcode < 8 && message.size()+n > limits_.request_bytes)) fail(1009);
         unsigned char mask[4];
         read(mask, 4, finish);
         std::string frame(n, '\0');

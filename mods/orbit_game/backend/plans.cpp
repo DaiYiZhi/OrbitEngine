@@ -1359,7 +1359,7 @@ Proposal Planner::fleet(Host& h, const Craft& pilot, const std::vector<Craft>& s
     invalidate();
     require(h.time_s()==0. && h.passive() && impl_->accepted.empty(),
             "Fleet preview requires an untouched deployment and idle controllers");
-    require(!ships.empty() && ships.size()<=1000 && delay>=lead_s && duration>0. &&
+    require(!ships.empty() && delay>=lead_s && duration>0. &&
             delay+duration>delay && delay+duration<=stop && stop<=86400. &&
             thrust>0. && std::isfinite(thrust),"Invalid fleet burn or time budget");
     Trial trial(h,pilot);

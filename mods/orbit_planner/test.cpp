@@ -154,7 +154,10 @@ int main() {
         rejects([]{solve({},[]{});});
         if (search_workers(1)!=1 || search_workers(0)<1 || search_workers(0)>8 ||
             search_workers(16)>16) throw std::runtime_error("Invalid worker limit");
-        rejects([]{search_workers(17);});
+        const auto cores=std::max(1u,std::thread::hardware_concurrency());
+        if (search_workers(17)!=std::min(cores,17u) || search_workers(256)!=std::min(cores,256u))
+            throw std::runtime_error("Planner worker limit or hardware clamp changed");
+        rejects([]{search_workers(257);});
     } catch (const std::exception& e) {
         std::cerr<<"Orbital planner: "<<e.what()<<'\n';
         return 1;

@@ -1,0 +1,27 @@
+{
+  "extends": "stress.json",
+  "id": "stress-cislunar",
+  "title": "地月系 · 5000 艘重度压力测试",
+  "summary": "3800 艘绕地，1200 艘绕月。八层轨道随机错开，含顺行、极轨附近和逆行飞船。开局自由滑行。",
+  "seed": 20270101,
+  "count": 5000,
+  "target": "",
+  "pair": null,
+  "benchmark": null,
+  "inclination_range_deg": [0, 125],
+  "regions": [
+    {"primary": "earth", "label": "近地低轨", "count": 1200, "altitude_range_km": [320, 2000]},
+    {"primary": "earth", "label": "地球中轨", "count": 850, "altitude_range_km": [2100, 32000]},
+    {"primary": "earth", "label": "地球同步高度带", "count": 500, "altitude_range_km": [33000, 39000]},
+    {"primary": "earth", "label": "地球高轨", "count": 600, "altitude_range_km": [40000, 110000]},
+    {"primary": "earth", "label": "地月空间远地轨道", "count": 650, "altitude_range_km": [111000, 300000]},
+    {"primary": "moon", "label": "近月低轨", "count": 500, "altitude_range_km": [100, 1200]},
+    {"primary": "moon", "label": "月球中轨", "count": 400, "altitude_range_km": [1300, 7500]},
+    {"primary": "moon", "label": "月球高轨", "count": 300, "altitude_range_km": [8000, 38000]}
+  ],
+  "goals": [
+    "拉远视角查看地月全景，或在名册中选中 SC-3801 查看月球低轨。",
+    "暂停后预测全部飞船，观察全队轨迹。继续运行可对比实况推进速度。"
+  ],
+  "capabilities": ["clock", "forecast", "maneuver", "attitude", "observe"]
+}

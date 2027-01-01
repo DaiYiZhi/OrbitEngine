@@ -408,6 +408,7 @@ void orbit_only(const Path& root) {
     s.rejected("load",R"({"level":"docking","levels":{"docking":{"orbit_only":true}}})");
     s.rejected("load",R"({"level":"ferry","levels":{"ferry":{"orbit_only":1}}})");
     s.rejected("load",R"({"level":"stress","levels":{"stress":{"rail_threads":-1}}})");
+    s.rejected("load",R"({"level":"stress","levels":{"stress":{"rail_threads":1025}}})");
     s.rejected("orbit_only",R"({"enabled":true})",false);
     const auto stale=s.run("preview",impulse);
     CHECK(s.run("orbit_only",R"({"enabled":true})").at("orbit_only").kind=='t');
@@ -588,7 +589,8 @@ void application(const Path& root) {
     // Ask for half a metre of surface clearance and zero relative velocity.
     const auto config=s.run("load",R"({"level":"solar"})").at("planning");
     CHECK(config.at("contact_mode").string()=="surfaces" && config.at("contact_modes").array.size()==3);
-    CHECK(config.at("max_workers").numeric()>=config.at("auto_workers").numeric());
+    CHECK(config.at("max_workers").numeric()==256 &&
+          config.at("max_workers").numeric()>=config.at("auto_workers").numeric());
     CHECK(config.at("objectives").array.size()==4);
     const auto scan=s.run("preview",R"({"body_id":"SC-01","generation":1,"mode":"rendezvous",)"
         R"("effective_s":0.05,"target_id":"SC-02","clearance_m":0.5,"flight_s":20,"min_flight_s":1,)"

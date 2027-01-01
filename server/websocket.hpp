@@ -15,8 +15,13 @@ using SocketHandle = int;
 #endif
 inline constexpr SocketHandle invalid_socket = static_cast<SocketHandle>(-1);
 using Clock = std::chrono::steady_clock;
-inline constexpr std::size_t max_request = 256 * 1024;
-inline constexpr std::size_t max_response = 8 * 1024 * 1024;
+inline constexpr std::size_t frame_ceiling = 128 * 1024 * 1024;
+struct Limits {
+    std::size_t request_bytes=256 * 1024;
+    std::size_t frame_bytes=8 * 1024 * 1024;
+    std::size_t receipt_bytes=64 * 1024 * 1024;
+    std::size_t receipt_count=4096;
+};
 
 std::string token();
 bool stopping();
@@ -37,6 +42,7 @@ public:
 // descriptors are close-on-exec. A Jolt process never holds a listening port.
 class Socket {
     SocketHandle fd_;
+    const Limits limits_;
     bool upgraded_ = false;
     bool readable(Clock::time_point deadline) const;
     void read(void* output, std::size_t bytes, Clock::time_point deadline);
@@ -44,7 +50,7 @@ class Socket {
     void send(unsigned opcode, std::string_view data);
     [[noreturn]] void fail(unsigned code);
 public:
-    explicit Socket(SocketHandle fd) : fd_(fd) {}
+    Socket(SocketHandle fd,const Limits& limits) : fd_(fd),limits_(limits) {}
     ~Socket();
     Socket(const Socket&) = delete;
     Socket& operator=(const Socket&) = delete;

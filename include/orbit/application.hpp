@@ -2,6 +2,8 @@
 // Trusted, build-matched C++ applications sit above Host. They can replace a
 // whole scenario and use isolated worlds. Portable controllers use mod.h instead.
 #include <orbit/host.hpp>
+#include <functional>
+#include <map>
 
 namespace orbit {
 struct AppResult {
@@ -11,6 +13,20 @@ struct AppResult {
 struct Presentation {
     std::string name, tags; // UTF-8 display name and a complete JSON object
 };
+// Optional extension. The server binds this once, before the first command.
+// The application may retain the check for synchronous use on this session's
+// command thread only. It must finish checking a candidate before adopting it.
+#define ORBIT_DESKTOP_SETTINGS_V1 1
+class DesktopSettings {
+public:
+    using Values=std::map<std::string,std::size_t>;
+    using Describe=std::function<Presentation(const std::string&)>;
+    using CatalogCheck=std::function<bool(const Host&,const Describe&)>;
+    virtual void configure_desktop(std::size_t frame_bytes,const Values&,CatalogCheck)=0;
+protected:
+    virtual ~DesktopSettings()=default;
+};
+
 class Application {
 public:
     virtual AppResult request(Host& host, const std::string& verb, const std::string& json,

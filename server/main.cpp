@@ -8,6 +8,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -27,8 +28,6 @@ using the_orbit_game_rail::Json;
 using the_orbit_game_rail::JsonParser;
 
 constexpr char protocol[] = "orbit.sandbox.v1";
-constexpr std::size_t max_commands = 4096;
-constexpr std::size_t max_bodies = 4096;
 constexpr std::size_t max_topics = 16;
 
 struct Options {
@@ -36,17 +35,60 @@ struct Options {
     std::filesystem::path application;
     std::vector<std::filesystem::path> mods;
     bool allow_disable = false;
+    local::Limits limits;
+    DesktopSettings::Values settings;
 };
 
 void require(bool valid, const char* error) {
     if (!valid) throw std::invalid_argument(error);
 }
 
+void read_performance(const std::filesystem::path& path,Options& out) {
+    std::ifstream file(path,std::ios::binary|std::ios::ate);
+    const std::streamoff length=file.tellg();
+    require(length>0 && length<=65536,"Expected a performance.json file up to 64 KiB");
+    std::string bytes(static_cast<std::size_t>(length),'\0');
+    require(bool(file.seekg(0).read(bytes.data(),length)),"Cannot read performance.json");
+    if (bytes.compare(0,3,"\xef\xbb\xbf")==0) bytes.erase(0,3);
+    const auto doc=JsonParser(bytes).parse();
+    require(doc.kind=='o',"Expected a performance.json object");
+    for (const auto& [section,fields]:doc.object) {
+        require(fields.kind=='o',"Expected performance settings object");
+        if (section=="applications") {
+            const auto it=fields.object.find(out.application.filename().u8string());
+            if (it==fields.object.end()) continue;
+            require(it->second.kind=='o',"Expected application settings object");
+            for (const auto& [key,value]:it->second.object) {
+                require(value.integer && value.numeric()>=0. && value.numeric()<=UINT32_MAX,
+                        "Expected unsigned application setting");
+                out.settings.emplace(key,static_cast<std::size_t>(value.numeric()));
+            }
+            continue;
+        }
+        require(section=="transport","Unknown performance.json section");
+        for (const auto& [key,value]:fields.object) {
+            const auto number=[&](std::size_t maximum) {
+                if (!value.integer || value.numeric()<1. || value.numeric()>maximum)
+                    throw std::invalid_argument("Invalid performance.json transport."+key);
+                return static_cast<std::size_t>(value.numeric());
+            };
+            if (key=="frame_mib") out.limits.frame_bytes=number(local::frame_ceiling>>20)<<20;
+            else if (key=="request_kib") out.limits.request_bytes=number(16384)<<10;
+            else if (key=="receipt_mib") out.limits.receipt_bytes=number(1024)<<20;
+            else if (key=="receipt_count") out.limits.receipt_count=number(1000000);
+            else throw std::invalid_argument("Unknown performance.json transport."+key);
+        }
+    }
+}
+
 Options options(int argc, std::filesystem::path::value_type** argv) {
     Options result;
+    std::filesystem::path performance;
     for (int i=1; i<argc; ++i) {
         const auto arg = std::filesystem::path(argv[i]).u8string();
         if (arg == "--mod" && i+1<argc) result.mods.emplace_back(argv[++i]);
+        else if (arg=="--performance" && i+1<argc && performance.empty())
+            performance=argv[++i];
         else if (arg=="--application" && i+1<argc && result.application.empty())
             result.application=argv[++i];
         else if (arg == "--jolt" && i+1<argc) {
@@ -54,8 +96,9 @@ Options options(int argc, std::filesystem::path::value_type** argv) {
             result.spec.jolt_executable = argv[++i];
             require(!result.spec.jolt_executable.empty(), "Expected Jolt executable");
         } else if (arg == "--allow-disable") result.allow_disable = true;
-        else throw std::invalid_argument("Usage: orbit_server [--application PACKAGE] [--mod PACKAGE]... [--jolt EXE] [--allow-disable]");
+        else throw std::invalid_argument("Usage: orbit_server [--performance JSON] [--application PACKAGE] [--mod PACKAGE]... [--jolt EXE] [--allow-disable]");
     }
+    if (!performance.empty()) read_performance(performance,result);
     return result;
 }
 
@@ -76,12 +119,13 @@ std::string num(double x) {
     return {buf, r.ptr};
 }
 
-template<class Range, class Encode> std::string list(const Range& range, Encode encode) {
+template<class Range, class Encode> std::string list(const Range& range, Encode encode,
+                                                    std::size_t limit=local::frame_ceiling) {
     std::string s = "[";
     for (const auto& item : range) {
         if (s.size() != 1) s += ',';
         s += encode(item);
-        if (s.size() > local::max_response) throw std::length_error("Output limit");
+        if (s.size() > limit) throw std::length_error("Output limit");
     }
     return s+']';
 }
@@ -197,7 +241,6 @@ class Session {
     const std::string identity = ",\"stream_instance_id\":" + quote(instance);
     Host host;
     std::shared_ptr<Application> app;
-    std::map<std::string,BodySpec> catalog;
     std::vector<std::size_t> staged_rotors;
     std::map<std::string,Receipt> receipts;
     std::vector<StatusTopic> topics;
@@ -218,30 +261,34 @@ class Session {
     std::string deferred, deferred_id;
     Clock::time_point ack_by{}, next_tick{};
 
-    std::string stamp() const {
-        return identity + ",\"metadata_revision\":" + std::to_string(topology) +
-               ",\"frame_sequence\":" + std::to_string(frame) + ",\"t\":" + num(host.time_s()) +
-               ",\"context_revision\":" + std::to_string(host.revision()) +
-               ",\"origin_revision\":0,\"motion_revision\":" + std::to_string(host.revision());
+    std::string stamp(const Host& source,bool replacing) const {
+        return identity + ",\"metadata_revision\":" + std::to_string(topology+replacing) +
+               ",\"frame_sequence\":" + std::to_string(frame+replacing) + ",\"t\":" + num(source.time_s()) +
+               ",\"context_revision\":" + std::to_string(source.revision()) +
+               ",\"origin_revision\":0,\"motion_revision\":" + std::to_string(source.revision());
     }
+    std::string stamp() const { return stamp(host,false); }
 
-    void init(const State& state) {
+    std::string catalog_frame(const Host& source,const State& state,std::vector<std::size_t>& rotors,
+                              const DesktopSettings::Describe& describe={}) const {
         std::size_t i = 0;
-        staged_rotors.clear();
+        rotors.clear();
+        const auto specs=source.specification();
         const auto roster = list(state.ids, [&](const std::string& id) {
-            const auto& spec = catalog.at(id);
-            if (state.rotational[i] && !spec.mass_stages.empty()) staged_rotors.push_back(i);
-            const auto info=app?app->describe(id):Presentation{id,"{\"dynamic\":true}"};
+            const auto& spec = specs.at(i);
+            require(spec.id==id,"Catalog order mismatch");
+            if (state.rotational[i] && !spec.mass_stages.empty()) rotors.push_back(i);
+            const auto info=describe ? describe(id) : app ? app->describe(id) : Presentation{id,"{\"dynamic\":true}"};
             return "{\"idx\":" + std::to_string(i++) + ",\"id\":" + quote(info.name) + ",\"body_id\":" + quote(id) +
-                   ",\"generation\":" + std::to_string(host.handle(id).generation) +
+                   ",\"generation\":" + std::to_string(source.handle(id).generation) +
                    ",\"r\":" + num(spec.radius_m) + ",\"m\":" + num(spec.gravity_mass_kg) +
                    ",\"tags\":"+info.tags+"}";
-        });
-        socket.text("{\"type\":\"init\"" + stamp() + ",\"protocol\":" + quote(protocol) +
+        },config.limits.frame_bytes);
+        return "{\"type\":\"init\"" + stamp(source,bool(describe)) + ",\"protocol\":" + quote(protocol) +
                     ",\"application\":"+quote(config.application.filename().u8string())+
                     (dynamic_cast<QueryBlocks*>(app.get()) ? ",\"query_blocks\":1" : "")+
                     (app && app->permits("control.stream",{},{},{}) ? ",\"control_stream\":1" : "")+
-                    ",\"mods\":" + list(host.mods(), quote) + ",\"commands\":" + list(host.commands(), quote) +
+                    ",\"mods\":" + list(source.mods(), quote) + ",\"commands\":" + list(source.commands(), quote) +
                     ",\"subscription\":{\"version\":1,\"topics\":[\"mod.status\"],\"max_topics\":" +
                     std::to_string(max_topics) + ",\"angular\":true}" +
                     ",\"position_scale\":1,\"G\":6.67430e-11,"
@@ -251,7 +298,7 @@ class Session {
                     ",\"frame_credit\":1,\"seek_reports\":1,\"frame_wait\":1,"
                     "\"contacts\":" + (config.spec.contacts ? "true" : "false") +
                     ",\"can_disable_mod\":" + (config.allow_disable && !app ? "true" : "false") +
-                    ",\"bodies\":" + roster + "}");
+                    ",\"bodies\":" + roster + "}";
     }
 
     void timing(bool failed=false) {
@@ -313,7 +360,7 @@ class Session {
         host.discard_events_through(event_cursor);
     }
 
-    std::string readings(const Observation& frame_data) {
+    std::string readings(const Observation& frame_data) const {
         std::size_t index=0;
         // A topic always invokes the advertised status verb, never a caller-
         // supplied action. The values belong to the enclosing committed frame.
@@ -327,36 +374,35 @@ class Session {
         });
     }
 
-    void publish(bool new_catalog) {
-        const auto observation=host.observe(topics);
-        const auto& state=observation.state;
-        if (new_catalog) init(state);
+    std::string state_frame(const Host& source,const State& state,const std::vector<std::size_t>& rotors,
+                            const Observation* observation) const {
+        const bool replacing=!observation;
         const auto vectors = [](const auto& v) { return numbers(v); };
-        auto header = "{\"type\":\"state\"" + stamp();
+        auto header = "{\"type\":\"state\"" + stamp(source,replacing);
         std::string columns;
-        if (packed) binary_columns(state,angular,staged_rotors,header,columns);
+        if (packed) binary_columns(state,angular,rotors,header,columns);
         else header+=",\"mass_kg\":"+numbers(state.mass_kg);
-        header+=trajectory_break ? ",\"trajectory_break\":true" : ",\"trajectory_break\":false";
-        if (app) header+=host.passive() ? ",\"controllers_active\":false" : ",\"controllers_active\":true";
+        header+=!replacing && trajectory_break ? ",\"trajectory_break\":true" : ",\"trajectory_break\":false";
+        if (app) header+=source.passive() ? ",\"controllers_active\":false" : ",\"controllers_active\":true";
         if (!packed && angular)
             header += ",\"orientation_xyzw\":" + list(state.orientations_xyzw, vectors) +
                       ",\"centers_m\":" + list(state.centers_m,vectors) +
                       ",\"angular_velocity_rad_s\":" + list(state.angular_velocity_rad_s, vectors) +
                       ",\"angular_momentum_kg_m2_s\":" + list(state.angular_momentum_kg_m2_s, vectors);
-        if (!packed && angular && !staged_rotors.empty()) {
+        if (!packed && angular && !rotors.empty()) {
             header+=",\"inertia_kg_m2\":{";
-            for (auto i:staged_rotors) {
-                if (i!=staged_rotors.front()) header+=',';
+            for (auto i:rotors) {
+                if (i!=rotors.front()) header+=',';
                 header+=quote(state.ids[i])+":"+numbers(state.inertia_kg_m2[i]);
             }
             header+='}';
         }
-        if (!topics.empty()) header += ",\"subscription\":{\"version\":1,\"topics\":" + readings(observation) + "}";
+        if (observation && !topics.empty()) header += ",\"subscription\":{\"version\":1,\"topics\":" + readings(*observation) + "}";
         header += '}';
         // Both formats use the same prefix and aligned Cartesian rows.
         static_assert(sizeof(Row) == 48 && std::numeric_limits<double>::is_iec559);
         const std::uint32_t offset = static_cast<std::uint32_t>((24+header.size()+7) & ~std::size_t(7));
-        const std::uint32_t fields[] = {topology, static_cast<std::uint32_t>(state.rows.size()),
+        const std::uint32_t fields[] = {topology+replacing, static_cast<std::uint32_t>(state.rows.size()),
                                         static_cast<std::uint32_t>(header.size()), offset};
         std::string packet = packed ? "TOG_KIN2" : "TOG_KIN1";
         packet.reserve(offset+state.rows.size()*sizeof(Row)+columns.size());
@@ -365,7 +411,22 @@ class Session {
         packet.resize(offset, '\0');
         if (!state.rows.empty()) packet.append(reinterpret_cast<const char*>(state.rows.data()), state.rows.size()*48);
         packet+=columns;
-        socket.binary(packet);
+        return packet;
+    }
+
+    bool fits_catalog(const Host& candidate,const DesktopSettings::Describe& describe) const {
+        std::vector<std::size_t> rotors;
+        const auto state=candidate.state();
+        try {
+            return catalog_frame(candidate,state,rotors,describe).size()<=config.limits.frame_bytes &&
+                   state_frame(candidate,state,rotors,nullptr).size()<=config.limits.frame_bytes;
+        } catch (const std::length_error&) { return false; }
+    }
+
+    void publish(bool new_catalog) {
+        const auto observation=host.observe(topics);
+        if (new_catalog) socket.text(catalog_frame(host,observation.state,staged_rotors));
+        socket.binary(state_frame(host,observation.state,staged_rotors,&observation));
         trajectory_break=false;
         unpublished=false;
         next_snapshot=Clock::now()+400ms;
@@ -445,13 +506,11 @@ class Session {
             require(verb!="clock.advance","Internal clock operation");
             auto result=app->request(host,verb,raw,paused);
             if (!result.error.empty()) throw AppError{std::move(result.error)};
-            require(result.json.size()+1024<local::max_response,"Application response exceeds frame limit");
+            require(result.json.size()+1024<config.limits.frame_bytes,"Application response exceeds frame limit");
             if (result.replaced) {
                 until_s=0.;
                 time_scale=1.;
                 work_s=.05;
-                catalog.clear();
-                for (const auto& spec:host.specification()) catalog.emplace(spec.id,spec);
                 topics.clear();
                 event_cursor=0;
                 trajectory_break=false;
@@ -460,11 +519,9 @@ class Session {
             return ",\"result\":"+result.json;
         }
         if (name == "body.spawn") {
-            require(catalog.size() < max_bodies, "Body limit");
             auto body = body_spec(input.at("body"));
             body.epoch_s = host.time_s();
             const auto handles = host.spawn_many({body});
-            catalog.emplace(body.id, body);
             ++topology;
             return ",\"body\":{\"id\":" + quote(body.id) + ",\"generation\":" +
                    std::to_string(handles.at(0).generation) + "}";
@@ -472,7 +529,6 @@ class Session {
         if (name == "body.remove") {
             const auto h = handle(input);
             host.remove_many({h});
-            catalog.erase(h.id);
             topics.erase(std::remove_if(topics.begin(), topics.end(), [&](const auto& t) {
                 return t.handle.id == h.id;
             }), topics.end());
@@ -565,11 +621,11 @@ class Session {
                 require(!result.replaced,"Invalid query response");
                 const auto head=prefix+stamp()+",\"ok\":true,\"result\":"+result.json+"}";
                 if (block.empty()) {
-                    require(head.size()<=local::max_response,"Invalid query response");
+                    require(head.size()<=config.limits.frame_bytes,"Invalid query response");
                     socket.text(head);
                 } else {
                     const auto offset=(head.size()+23u)&~std::size_t{7};
-                    require(offset+block.size()<=local::max_response,"Query block too large");
+                    require(offset+block.size()<=config.limits.frame_bytes,"Query block too large");
                     const std::uint32_t fields[]={static_cast<std::uint32_t>(head.size()),static_cast<std::uint32_t>(offset)};
                     std::string message("TOG_QRY1",8);
                     message.reserve(offset+block.size());
@@ -616,7 +672,7 @@ class Session {
         const bool pause_only=name=="runtime_timing" && input.object.count("paused") &&
             input.at("paused").kind=='t' && !input.object.count("until_s") && !input.object.count("time_scale");
         // Legacy clients with an exhausted journal can always stop the clock.
-        const bool saturated=receipts.size()>=max_commands || receipt_bytes>=64u*1024u*1024u;
+        const bool saturated=receipts.size()>=config.limits.receipt_count || receipt_bytes>=config.limits.receipt_bytes;
         if (!control && saturated && !pause_only) return reject("request_limit");
         const auto previous = topology;
         const auto time = host.time_s();
@@ -655,6 +711,11 @@ public:
         host.load(config.mods);
         if (!config.application.empty())
             app=load_application(config.application,config.spec,config.mods);
+        if (auto* settings=dynamic_cast<DesktopSettings*>(app.get()))
+            settings->configure_desktop(config.limits.frame_bytes,config.settings,
+                [this](const Host& candidate,const DesktopSettings::Describe& describe) {
+                    return fits_catalog(candidate,describe);
+                });
     }
 
     void run() {
@@ -730,11 +791,13 @@ int main(int argc, char** argv) {
         const auto key = local::token();
         local::Listener listener;
         std::cout << "{\"port\":" << listener.port() << ",\"path\":\"/flight\",\"protocol\":\""
-                  << protocol << "\",\"key\":\"" << key << "\"}\n" << std::flush;
+                  << protocol << "\",\"frame_bytes\":" << config.limits.frame_bytes
+                  << ",\"request_bytes\":" << config.limits.request_bytes
+                  << ",\"key\":\"" << key << "\"}\n" << std::flush;
         while (!local::stopping()) {
             const auto fd = listener.accept();
             if (fd == local::invalid_socket) break;
-            local::Socket socket(fd);
+            local::Socket socket(fd,config.limits);
             try { serve(socket, config, key); }
             catch (const std::invalid_argument&) { socket.close(1007); }
             catch (const std::exception&) { socket.close(1011); }

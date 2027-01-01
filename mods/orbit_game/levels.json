@@ -7,5 +7,6 @@
               "tethys":"saturn","dione":"saturn","rhea":"saturn","iapetus":"saturn",
               "nix":"pluto","hydra":"pluto"},
   "scenes": ["solar.json", "tutorial.json", "docking.json", "jupiter.json", "neptune.json", "ferry.json",
-             "journey.json", "expedition.json", "torch.json", "jovian.json", "stress.json", "stress-burn.json"]
+             "journey.json", "expedition.json", "torch.json", "jovian.json", "stress.json", "stress-burn.json",
+             "stress-cislunar.json"]
 }

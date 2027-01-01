@@ -5,6 +5,7 @@
 // is eligible. No executable path or internal verb is supplied by the client.
 struct FlightAddon {
     std::shared_ptr<Application> module;
+    std::function<bool(const Host&,const Deployment&)> fits;
     bool running=false, interrupted=false, missiles=false;
     double epoch=0.;
     std::uint64_t tick=0;
@@ -101,6 +102,10 @@ struct FlightAddon {
                 require(next.ships.emplace(id,s).second);
                 next.names[id]=info.name;
                 next.primaries[id]=primary;
+            }
+            if (fits && !fits(candidate,next)) {
+                module->request(host,"flight.reject","{\"args\":{}}",true);
+                return {{},catalog_too_large};
             }
             auto migrated=planner->for_appended_catalog(host,candidate);
             require(module->request(candidate,"flight.accept","{\"args\":{}}",true).error.empty());

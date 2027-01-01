@@ -20,8 +20,8 @@ std::size_t available_cpus() {
 }
 struct Layout { std::size_t width; unsigned lanes; };
 Layout layout(std::size_t count,const BatchOptions& options) {
-    if (!options.threads_per_world || options.threads_per_world>64)
-        throw std::invalid_argument("Expected 1 to 64 integration threads per world");
+    if (!options.threads_per_world || options.threads_per_world>max_gravity_threads)
+        throw std::invalid_argument("Expected 1 to "+std::to_string(max_gravity_threads)+" integration threads per world");
     const auto available=available_cpus();
     const auto budget=options.cpu_budget ? std::min(available,options.cpu_budget) : available;
     const auto lanes=std::min<std::size_t>(options.threads_per_world,budget);

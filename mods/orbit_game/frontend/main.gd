@@ -1230,7 +1230,7 @@ func _receive_forecast(result:Dictionary) -> void:
 		_forecast_data.nodes=result.nodes
 		_forecast_data.impulses=result.get("watched_impulses",{})
 	if result.get("packed",0)==1:
-		if not _block_reader or not _block_reader.start(result,_forecast_data.anchor):
+		if not _block_reader or not _block_reader.start(result,_forecast_data.anchor,ui.feed.slots):
 			_reject_forecast(result)
 			return
 		if _block_reader.busy():

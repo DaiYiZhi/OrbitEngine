@@ -171,7 +171,16 @@ void settings() {
     check(gravity_info(direct(4),65).threads==4,"Wrong CPU thread count");
     check(gravity_info(direct(4),3).threads==1,"Small rosters need one lane group");
     reject([]{World w(direct(0));});
-    reject([]{World w(direct(65));});
+    check(gravity_info(direct(65),260).threads==65,"Old Direct thread limit retained");
+    check(gravity_info(direct(1024),4096).threads==1024,"Direct thread ceiling");
+    reject([]{World w(direct(1025));});
+    WorldSpec rail;
+    rail.mode=Mode::Rail;
+    rail.gravity_threads=1024;
+    check(gravity_info(rail,65536).threads==1024 && gravity_info(rail,5000).threads==78,
+          "Rail thread ceiling or work partition changed");
+    rail.gravity_threads=1025;
+    reject([&]{gravity_info(rail,65536);});
     auto cfg=direct(2);
     cfg.mode=Mode::Rail;
     reject([&]{gravity_info(cfg,1);});

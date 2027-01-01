@@ -81,7 +81,7 @@ func run(test) -> bool:
 	if game.level.get("supports_orbit_only",false):
 		var panel=game.settings
 		panel.open(game.level)
-		panel.rail_threads.select(4)
+		panel.rail_threads.text="4"
 		panel.orbit_only.button_pressed=true
 		panel._save()
 		if not await test._settle("save flight settings") or not test._check(

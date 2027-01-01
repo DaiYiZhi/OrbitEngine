@@ -21,6 +21,8 @@ struct LevelSettings {
 struct FlightSettings {
     std::filesystem::path directory;
     std::map<std::string,LevelSettings> levels;
+    unsigned default_rail_threads{};
+    std::size_t frame_bytes=8u<<20;
 };
 
 struct SceneInfo {

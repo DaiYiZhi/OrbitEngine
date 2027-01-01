@@ -174,9 +174,10 @@ void validate(const WorldSpec& spec) {
         throw std::invalid_argument("Unknown gravitational acceleration backend");
     if (selected!=GravityBackend::Reference && spec.mode!=Mode::NBody)
         throw std::invalid_argument("Accelerated gravity requires an N-body world");
-    if (!spec.gravity_threads || spec.gravity_threads>64 ||
+    if (!spec.gravity_threads || spec.gravity_threads>max_gravity_threads ||
         (spec.mode!=Mode::Rail && selected!=GravityBackend::Direct && spec.gravity_threads!=1))
-        throw std::invalid_argument("Choose 1 to 64 threads for Rail or direct gravity, 1 for other backends");
+        throw std::invalid_argument("Choose 1 to "+std::to_string(max_gravity_threads)+
+                                    " threads for Rail or direct gravity, 1 for other backends");
 #ifndef ORBIT_BUILD_GPU
     if (selected==GravityBackend::OpenCL || selected==GravityBackend::CUDA)
         throw std::runtime_error("GPU gravity was disabled in this build");

@@ -68,13 +68,13 @@ string avoidance_name(Avoidance mode) {
     }
     throw std::invalid_argument("Invalid search settings");
 }
-string planning_settings() {
+string planning_settings(std::size_t default_workers) {
     return "{\"contact_modes\":"+list(avoidance_modes,[](auto mode){return q(avoidance_name(mode));})+
         ",\"contact_mode\":"+q(avoidance_name(default_avoidance))+
         ",\"objectives\":[\"min_dv\",\"earliest\",\"shortest\",\"balanced\"]"+
         ",\"select_primary\":true,\"max_assists\":6,\"beam_limit\":64,\"assists\":{\"min\":1,\"max\":2,\"beam_width\":4,\"flyby_floor_m\":100000}"+
         ",\"max_workers\":"+std::to_string(orbit_planner::max_workers)+
-        ",\"auto_workers\":"+std::to_string(orbit_planner::search_workers(0))+"}";
+        ",\"auto_workers\":"+std::to_string(orbit_planner::search_workers(default_workers))+"}";
 }
 string metadata(const SceneInfo& s) {
     auto boolean=[](bool value){return value?"true":"false";};
@@ -104,8 +104,10 @@ string metadata(const SceneInfo& s) {
     return result;
 }
 
-FlightSettings flight_settings(const Json& args) {
+FlightSettings flight_settings(const Json& args,unsigned default_threads,std::size_t frame_bytes) {
     FlightSettings settings;
+    settings.default_rail_threads=default_threads;
+    settings.frame_bytes=frame_bytes;
     auto path=[](const Json& value) {
         const auto& s=value.string();
         require(s.find('\0')==string::npos);
@@ -125,7 +127,7 @@ FlightSettings flight_settings(const Json& args) {
             if (row.object.count("duration_s")) choice.duration_s=row.at("duration_s").numeric();
             if (row.object.count("rail_threads")) {
                 const double threads=row.at("rail_threads").numeric();
-                require(threads==0. || threads==1. || threads==2. || threads==3. || threads==4. || threads==6.);
+                require(threads>=0. && threads<=max_gravity_threads && threads==std::floor(threads));
                 choice.rail_threads=static_cast<unsigned>(threads);
             }
             if (row.object.count("orbit_only")) {
@@ -384,14 +386,34 @@ string rig_json(const Rig& rig,const std::vector<constraints::Hit>& hits={}) {
         ",\"ports_m\":["+list(a,n)+","+list(b,n)+"],\"hits\":"+events+"}";
 }
 
+constexpr char catalog_too_large[]="物体目录或状态超出单帧预算，请增大 performance.json 中的 frame_mib。";
+
+Presentation presentation(const Deployment& scene,const string& id) {
+    const auto name=scene.names.count(id)?scene.names.at(id):id;
+    const auto it=scene.ships.find(id);
+    if (it==scene.ships.end()) {
+        const auto p=scene.primaries.find(id);
+        return {name,"{\"dynamic\":false,\"primary\":"+q(p==scene.primaries.end()?scene.central_body:p->second)+"}"};
+    }
+    return {name,"{\"dynamic\":true,\"auxiliary\":"+string(it->second.auxiliary?"true":"false")+
+        ",\"primary\":"+q(scene.primaries.at(id))+
+        ",\"ship_type\":"+q(it->second.id)+",\"model\":"+q(it->second.model)+","+params(it->second)+"}"};
+}
+
 #include "flight_addon.hpp"
 
 class Game final:public Application
+#ifdef ORBIT_DESKTOP_SETTINGS_V1
+    ,public DesktopSettings
+#endif
 #ifdef ORBIT_QUERY_BLOCKS_V1
     ,public QueryBlocks,public OrbitAdvance
 #endif
 {
     AppContext context;
+    unsigned rail_threads{};
+    std::size_t planner_workers{},frame_bytes=8u<<20,page_bytes=3u<<20;
+    std::function<bool(const Host&,const Deployment&)> fits;
     CoastMethod orbital=nullptr;
     Scenes scenes;
     Deployment current;
@@ -436,9 +458,11 @@ class Game final:public Application
             }
         }
         FlightAddon addon;
+        if (fits && !fits(staged,next)) return {{},catalog_too_large};
+        addon.fits=fits;
         if (!local) addon.bind(context,staged,next);
         const auto& scene=next.scene;
-        string result="{"+metadata(scene)+",\"planning\":"+planning_settings()+",\"level\":"+q(scene.id)+",\"pilot\":"+q(next.pilot)+
+        string result="{"+metadata(scene)+",\"planning\":"+planning_settings(planner_workers)+",\"level\":"+q(scene.id)+",\"pilot\":"+q(next.pilot)+
             ",\"target\":"+q(next.target)+",\"focus\":"+q(next.focus)+
             ",\"supports_orbit_only\":"+(orbital && !local?"true":"false")+
             (addon.module?",\"combat_protocol\":2":"")+
@@ -534,6 +558,7 @@ class Game final:public Application
             options.density=count("density",1);
             options.results=count("results",1);
             options.workers=count("workers",0);
+            if (!options.workers) options.workers=planner_workers;
             options.continuous=flag("continuous");
             options.budget_s=number("compute_s",mode=="journey"?70.:20.);
             if (!(arcs.prograde || arcs.retrograde) || (arcs.max_revs && *arcs.max_revs<arcs.min_revs) ||
@@ -948,7 +973,7 @@ class Game final:public Application
     AppResult process(Host& host,const string& verb,const Json& args,bool paused,string* bytes,Forecast::Sampler sampler,
                       const string& raw) {
         require(args.kind=='o');
-        if (verb=="catalog") return {catalog(scenes,context.defaults.contacts,flight_settings(args)),{}};
+        if (verb=="catalog") return {catalog(scenes,context.defaults.contacts,flight_settings(args,rail_threads,frame_bytes)),{}};
         if (verb=="clock.advance") {
             require(!paused && !current.scene.id.empty() && !rig);
             return advance(host,args.at("until_s").numeric(),args.at("seek_s").numeric());
@@ -978,7 +1003,7 @@ class Game final:public Application
         }
         if (verb=="menu") return replace(host,{});
         if (verb=="load") {
-            const auto settings=flight_settings(args);
+            const auto settings=flight_settings(args,rail_threads,frame_bytes);
             auto next=scenes.deploy(args.at("level").string(),
                 args.object.count("pilot_ship")?args.at("pilot_ship").string():"",settings);
             require(!next.rig || context.defaults.contacts);
@@ -1202,7 +1227,7 @@ class Game final:public Application
                     watched+=q(other)+":"+nodes_json(impulses,0.);
                 }
                 watched+='}';
-                prediction=std::make_unique<Forecast>(host,c,span,segments(args,96),edges,adaptive,sampler);
+                prediction=std::make_unique<Forecast>(host,c,span,segments(args,96),edges,adaptive,sampler,page_bytes);
                 forecast_craft=c;
                 ++forecast_serial;
                 if (bytes) {
@@ -1292,6 +1317,22 @@ class Game final:public Application
 
 public:
     explicit Game(const AppContext& ctx):context(ctx),scenes(ctx.assets) {}
+#ifdef ORBIT_DESKTOP_SETTINGS_V1
+    void configure_desktop(std::size_t bytes,const Values& values,CatalogCheck check) override {
+        frame_bytes=bytes;
+        for (const auto& [key,value]:values) {
+            if (key=="rail_threads" && value<=max_gravity_threads) rail_threads=static_cast<unsigned>(value);
+            else if (key=="planner_workers" && value<=orbit_planner::max_workers) planner_workers=value;
+            else if (key=="forecast_page_kib" && value>0 && value<=131072) page_bytes=value<<10;
+            else throw std::invalid_argument("Invalid orbit_game performance setting: "+key);
+        }
+        // Leave space for query metadata and the first page's column IDs.
+        page_bytes=std::min(page_bytes,frame_bytes/2);
+        fits=[validate=std::move(check)](const Host& candidate,const Deployment& d) {
+            return validate(candidate,[&](const string& id){return presentation(d,id);});
+        };
+    }
+#endif
     void destroy() noexcept override {delete this;}
     AppResult request(Host& host,const string& verb,const string& json,bool paused) noexcept override {
         return dispatch(host,verb,json,paused,nullptr,nullptr);
@@ -1322,15 +1363,7 @@ public:
         }
     }
     Presentation describe(const string& id) const override {
-        const auto name=current.names.count(id)?current.names.at(id):id;
-        const auto it=current.ships.find(id);
-        if (it==current.ships.end()) {
-            const auto p=current.primaries.find(id);
-            return {name,"{\"dynamic\":false,\"primary\":"+q(p==current.primaries.end()?current.central_body:p->second)+"}"};
-        }
-        return {name,"{\"dynamic\":true,\"auxiliary\":"+string(it->second.auxiliary?"true":"false")+
-            ",\"primary\":"+q(current.primaries.at(id))+
-            ",\"ship_type\":"+q(it->second.id)+",\"model\":"+q(it->second.model)+","+params(it->second)+"}"};
+        return presentation(current,id);
     }
     bool permits(const string& command,const string& mod,const string& verb,const string& id) const override {
         if (command=="control.stream") return true;

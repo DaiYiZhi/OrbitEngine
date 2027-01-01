@@ -81,7 +81,7 @@ The worker count is a ceiling. A finite search starts with the requested number 
 
 Use `solve_parallel` only when the application can isolate each review world. The coordinator screens candidates. Each worker invokes its supplied `Shooter` once, synchronously, and returns a `Publish` callback. The coordinator publishes in candidate order. Never keep references to the shooter, the worker's checkpoint or local scratch data. Deadline checks may run concurrently. Workers finish before the call returns.
 
-OrbitGame's automatic route search uses half the logical CPU count, clamped to 1–8 workers. Explicit settings are 1–16 and limited by available work and cores. This controls **candidate review**. `WorldSpec::gravity_threads` controls **integration within a world**. Avoid creating a full integration pool for every small trial. Serial `solve` and torch search remain serial.
+OrbitGame's automatic route search uses half the logical CPU count, clamped to 1–8 workers. Explicit settings are 1–256 and limited by available work and cores. This controls **candidate review**. `WorldSpec::gravity_threads` controls **integration within a world**. Avoid creating a full integration pool for every small trial. Serial `solve` and torch search remain serial.
 
 ## When changing the solver
 
