@@ -79,7 +79,7 @@ int main() {
 完整相互引力默认使用 REBOUND BASIC。显式选择 `direct` 可启用双精度 CPU 并行，在支持的机器上使用 AVX2。GPU 路径 `cuda` 与 `opencl` 只在显式选择时加载本机驱动。使用 `-DORBIT_BUILD_GPU=OFF` 可以在构建时移除这两条路径。它们共用原 IAS15，不改写 Rail 外场和接触判定。
 
 - [外部 SDK 与 Mod 模板](docs/sdk.md)　[静态检查](sdk_check/README.md)　[独立 C++ 示例](examples/free_flight.cpp)
-- [全 N 体实验与 CSV 输入输出](science/README.md)　[插件调度](docs/host.md)　[回归验证](docs/mod-validation.md)
+- [全 N 体实验与 CSV 输入输出](science/README.md)　[轨道外推跑分](docs/orbit-propagation-benchmarks.md)　[插件调度](docs/host.md)　[回归验证](docs/mod-validation.md)
 - [本机 WebSocket](server/README.md)　[可选桌面端](docs/desktop.md)
 - [物理 API](include/orbit/engine.hpp)　[宿主 API](include/orbit/host.hpp)　[C ABI v1](include/orbit/mod.h)
 
